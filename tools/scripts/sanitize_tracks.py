@@ -64,6 +64,8 @@ STRIP_WORDS = [
     "official lyric video",
     "official audio video",
     "official hd video",
+    "official teaser video",
+    "official trailer video",
     "official video",
     "official audio",
     "lyric video",
@@ -132,12 +134,19 @@ def sanitize_name(name):
     Make a name safe for a file/folder, with no special characters.
     - "_" becomes a space     -> "rain_dead" -> "Rain Dead"
     - "/" and "\\" are removed -> "AC/DC"    -> "ACDC"
+    - "&" "@" "#" "%" are spelled out, "!" is removed
     - other invalid characters are removed and words are title-cased.
+    Must stay identical to plex_utils.sanitizeFilename (tests check this).
     """
     if not name:
         return ""
     name = str(name).strip()
     name = name.replace("_", " ")
+    name = name.replace("&", "and")
+    name = name.replace("@", "at")
+    name = name.replace("#", "number")
+    name = name.replace("%", "percent")
+    name = name.replace("!", "")
     name = name.replace("/", "").replace("\\", "")
     for ch in '<>:"|?*':
         name = name.replace(ch, "")

@@ -308,7 +308,7 @@ def ensure_local_files(tracks: list, playlist_name: str, music_path: str):
         album_folder = os.path.join(playlist_folder, safe_artist, safe_album)
         createFolder(album_folder)
 
-        prefer_flac = os.environ.get("PREFER_FLAC", "true").lower() in ["true", "1", "yes"]
+        prefer_flac = (os.environ.get("PREFER_FLAC") or "true").lower() in ["true", "1", "yes"]
         file_ext = "flac" if prefer_flac else "mp3"
         expected_filename = f"{safe_artist} - {safe_track}.{file_ext}"
         expected_filepath = os.path.join(album_folder, expected_filename)
@@ -604,8 +604,8 @@ def download_track(output_folder: str, track_name: str, artist_name: str, expect
     embedded-metadata checks after download) and quarantines wrong videos.
     """
     download_stats["downloads_attempted"] += 1
-    ytdlp_log_level = os.environ.get("LOG_LEVEL", "INFO").upper()
-    prefer_flac = os.environ.get("PREFER_FLAC", "true").lower() in ["true", "1", "yes"]
+    ytdlp_log_level = (os.environ.get("LOG_LEVEL") or "INFO").upper()
+    prefer_flac = (os.environ.get("PREFER_FLAC") or "true").lower() in ["true", "1", "yes"]
 
     if not quarantine_dir:
         quarantine_dir = os.path.join(output_folder, "_quarantine")
@@ -774,9 +774,9 @@ def get_one_star_tracks(plex: PlexServer, library_name: str) -> List[Dict]:
     return one_star_tracks
 
 
-def delete_plex_track(track, playlist_name: str = "Unknown"):
+def delete_plex_track(track, playlist_name: str = "Unknown") -> bool:
     """
-    Delete a track from the Plex library and filesystem.
+    Delete a track from the Plex library and filesystem. Returns True on success.
     """
     track_title = track.title
     artist_name = track.artist().title if hasattr(track, 'artist') and track.artist() else "Unknown"
@@ -784,9 +784,11 @@ def delete_plex_track(track, playlist_name: str = "Unknown"):
         track.delete()
         logging.debug(f"\U0001F5D1\uFE0F  [CLEANUP] Deleted from Plex: '{track_title}'")
         track_deletion_success(playlist_name, artist_name, track_title)
+        return True
     except Exception as e:
         logging.error(f"\U0000274C [CLEANUP] Failed to delete '{track_title}': {e}")
         track_deletion_failure()
+        return False
 
 
 download_stats = {
