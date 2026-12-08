@@ -5,23 +5,39 @@ Handles:
 - Syncing Plex playlists (from JSON + live server) to ListenBrainz
 - Checking LB playlists for tracks missing from Plex
 - Removing 1-star tracks from all ListenBrainz playlists they appear in
+- Sending Plex play history (listens) and loved tracks to ListenBrainz
+- Building Discover Weekly and Release Radar from ListenBrainz recommendations
 """
 
 import json
 import logging
 import os
 import time
+from datetime import datetime
 from typing import Dict, List, Optional, Set, Tuple
 
+import musicbrainzngs
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
+
+from common_utils import (
+    load_sync_state,
+    save_sync_state,
+    filter_already_recommended,
+    record_recommended_tracks,
+)
+
+# musicbrainzngs refuses requests until a user agent is set; lastfm_utils sets its own too.
+musicbrainzngs.set_useragent("Plex-Track-Manager", "0.7", "https://github.com/NyanCod3r/Plex-Track-Manager")
+logging.getLogger("musicbrainzngs").setLevel(logging.WARNING)
 
 LB_API_BASE = "https://api.listenbrainz.org"
 MB_API_BASE = "https://musicbrainz.org/ws/2"
 MB_USER_AGENT = "plex-track-manager/1.0 (plex-track-manager)"
 MAX_TRACKS_PER_ADD = 100
 MB_RATE_LIMIT = 1.0
+LISTENS_PER_REQUEST = 100
 
 _mb_cache: dict = {}
 _mb_last_request: float = 0.0
@@ -481,3 +497,210 @@ def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: 
     return {"created": created, "updated": updated, "skipped": skipped, "errors": errors}
 
 
+def _lb_post(path: str, lb_token: str, body: dict) -> requests.Response:
+    """POST to ListenBrainz, waiting out rate limits. The caller checks the status."""
+    for _ in range(3):
+        resp = _session.post(f"{LB_API_BASE}{path}", headers=_lb_headers(lb_token), json=body, timeout=30)
+        if resp.status_code != 429:
+            break
+        time.sleep(int(resp.headers.get("X-RateLimit-Reset-In", 10)) + 1)
+    return resp
+
+
+def _to_listen(item) -> Optional[dict]:
+    """Convert a Plex history item to a ListenBrainz listen, or None if unusable."""
+    artist = getattr(item, "originalTitle", None) or getattr(item, "grandparentTitle", None)
+    title = getattr(item, "title", None)
+    viewed_at = getattr(item, "viewedAt", None)
+    if not (artist and title and viewed_at):
+        return None
+    metadata = {"artist_name": artist, "track_name": title}
+    album = getattr(item, "parentTitle", None)
+    if album:
+        metadata["release_name"] = album
+    return {"listened_at": int(viewed_at.timestamp()), "track_metadata": metadata}
+
+
+def _submit_listens(lb_token: str, listens: list) -> int:
+    """
+    Submit one batch of listens and return how many were accepted.
+    A single invalid listen makes LB reject the whole batch, so a rejected batch
+    is retried one by one. Any other failure raises.
+    """
+    resp = _lb_post("/1/submit-listens", lb_token, {"listen_type": "import", "payload": listens})
+    if resp.status_code == 400:
+        if len(listens) == 1:
+            logging.warning(f"[LB] Listen rejected: {listens[0]['track_metadata']} ({resp.text[:200]})")
+            return 0
+        return sum(_submit_listens(lb_token, [listen]) for listen in listens)
+    resp.raise_for_status()
+    return len(listens)
+
+
+def _sync_listens(music_sections: list, lb_token: str, state: dict) -> None:
+    if "lb_last_listen_timestamp" not in state:
+        full_history = (os.environ.get("SYNC_FULL_HISTORY") or "true").lower() in ["true", "1", "yes"]
+        state["lb_last_listen_timestamp"] = 0 if full_history else int(time.time())
+    min_date = datetime.fromtimestamp(state["lb_last_listen_timestamp"] + 1)
+
+    # Read every library before submitting: if one fails, the timestamp must not
+    # move past plays that were never read.
+    listens = []
+    for section in music_sections:
+        listens.extend(filter(None, (_to_listen(i) for i in section.history(mindate=min_date))))
+    listens.sort(key=lambda listen: listen["listened_at"])
+
+    sent = 0
+    for i in range(0, len(listens), LISTENS_PER_REQUEST):
+        batch = listens[i:i + LISTENS_PER_REQUEST]
+        sent += _submit_listens(lb_token, batch)
+        state["lb_last_listen_timestamp"] = batch[-1]["listened_at"]
+        save_sync_state(state)
+    logging.info(f"[LB] Sent {sent}/{len(listens)} listens")
+
+
+def _sync_loved(music_sections: list, lb_token: str, state: dict) -> None:
+    loved_hashes = set(state.get("lb_loved_hashes", []))
+    count = 0
+    for section in music_sections:
+        for track in section.searchTracks(filters={"userRating>>=": 8}):
+            if not (track.userRating and track.userRating >= 8.0):
+                continue
+            # originalTitle is the track artist on compilations; grandparentTitle the album artist.
+            artist = getattr(track, "originalTitle", None) or getattr(track, "grandparentTitle", None) or ""
+            track_hash = f"{artist}:{track.title}".lower()
+            if track_hash in loved_hashes:
+                continue
+            mbid = _lookup_mbid(artist, track.title)
+            if not mbid:
+                continue
+            resp = _lb_post("/1/feedback/recording-feedback", lb_token, {"recording_mbid": mbid, "score": 1})
+            if not resp.ok:
+                logging.debug(f"[LB] Could not love '{artist} - {track.title}': {resp.text[:200]}")
+                continue
+            loved_hashes.add(track_hash)
+            state["lb_loved_hashes"] = list(loved_hashes)
+            count += 1
+    logging.info(f"[LB] Loved {count} new tracks")
+
+
+def sync_plex_to_lb(plex, lb_token: str, mb_cache_file: str = "") -> None:
+    """Send Plex play history and loved tracks (4-5 stars) to ListenBrainz."""
+    state = load_sync_state()
+    music_sections = [s for s in plex.library.sections() if s.type == "artist"]
+
+    try:
+        _sync_listens(music_sections, lb_token, state)
+    except Exception as exc:
+        logging.error(f"[LB] Could not send listens: {exc}")
+
+    _load_mb_cache(mb_cache_file)
+    try:
+        _sync_loved(music_sections, lb_token, state)
+    except Exception as exc:
+        logging.error(f"[LB] Could not send loved tracks: {exc}")
+    _save_mb_cache(mb_cache_file)
+    save_sync_state(state)
+
+
+def _finish_recommendations(tracks: list, state: dict, label: str) -> list:
+    """Record the chosen tracks in the cooldown history and persist it."""
+    record_recommended_tracks(state, tracks)
+    save_sync_state(state)
+    logging.info(f"[{label}] Final playlist: {len(tracks)} tracks")
+    return tracks
+
+
+def generate_lb_discover_weekly(lb_username: str, lb_token: str, max_tracks: int = 20) -> list:
+    """Build 'Discover Weekly' from the newest ListenBrainz 'Weekly Exploration' playlist."""
+    try:
+        resp = _session.get(
+            f"{LB_API_BASE}/1/user/{lb_username}/playlists/createdfor",
+            headers=_lb_headers(lb_token),
+            params={"count": 50},
+            timeout=30,
+        )
+        resp.raise_for_status()
+        weekly = []
+        for entry in resp.json().get("playlists", []):
+            playlist = entry.get("playlist", {})
+            extension = playlist.get("extension", {}).get("https://musicbrainz.org/doc/jspf#playlist", {})
+            patch = extension.get("additional_metadata", {}).get("algorithm_metadata", {}).get("source_patch")
+            if patch == "weekly-exploration":
+                weekly.append(playlist)
+        if not weekly:
+            logging.info("[DISCOVER WEEKLY] ListenBrainz has no 'Weekly Exploration' playlist for you yet. "
+                         "It needs more listening history.")
+            return []
+        newest = max(weekly, key=lambda p: p.get("date", ""))
+        playlist_mbid = newest["identifier"].split("/")[-1]
+        tracks = [
+            {"title": t["title"], "artist": t["creator"], "album": t["album"], "duration": t["duration"]}
+            for t in get_lb_playlist_tracks(playlist_mbid, lb_token, fetch_metadata=True)
+            if t["title"] and t["creator"]
+        ]
+    except Exception as exc:
+        logging.error(f"[DISCOVER WEEKLY] Failed to get recommendations from ListenBrainz: {exc}")
+        return []
+    # Filter before truncating, so the whole weekly playlist is worked through
+    # across cycles instead of the same first N tracks being re-offered.
+    state = load_sync_state()
+    fresh = filter_already_recommended(tracks, state, "DISCOVER WEEKLY")
+    return _finish_recommendations(fresh[:max_tracks], state, "DISCOVER WEEKLY")
+
+
+def _release_tracks(release: dict) -> list:
+    """Fetch the track list of a ListenBrainz fresh release from MusicBrainz."""
+    data = musicbrainzngs.get_release_by_id(release["release_mbid"], includes=["recordings", "artist-credits"])
+    info = data.get("release", {})
+    # First credited artist only: a full credit can be too long for a folder name.
+    credits = [c for c in info.get("artist-credit", []) if isinstance(c, dict)]
+    artist = credits[0]["artist"]["name"] if credits else release["artist_credit_name"]
+    tracks = []
+    for medium in info.get("medium-list", []):
+        for entry in medium.get("track-list", []):
+            recording = entry.get("recording", {})
+            if recording.get("title"):
+                length = recording.get("length")
+                tracks.append({
+                    "title": recording["title"],
+                    "artist": artist,
+                    "album": release.get("release_name", ""),
+                    "duration": int(length) / 1000.0 if length else None,
+                })
+    return tracks
+
+
+def generate_lb_release_radar(lb_username: str, lb_token: str, max_tracks: int = 20, days_back: int = 30) -> list:
+    """Build 'Release Radar' from the ListenBrainz fresh releases for the user's artists."""
+    try:
+        resp = _session.get(
+            f"{LB_API_BASE}/1/user/{lb_username}/fresh_releases",
+            headers=_lb_headers(lb_token),
+            params={"past": "true", "future": "false", "days": min(max(days_back, 1), 90)},
+            timeout=60,
+        )
+        resp.raise_for_status()
+        releases = resp.json().get("payload", {}).get("releases", [])
+    except Exception as exc:
+        logging.error(f"[RELEASE RADAR] Failed to get fresh releases from ListenBrainz: {exc}")
+        return []
+
+    releases = [
+        r for r in releases
+        if r.get("release_mbid") and r.get("release_group_primary_type") in ("Album", "Single", "EP")
+    ]
+    releases.sort(key=lambda r: (r.get("confidence") or 0, r.get("release_date") or ""), reverse=True)
+
+    # Filter each release before counting, so releases already recommended do
+    # not shadow newer ones for the length of the cooldown.
+    state = load_sync_state()
+    tracks = []
+    for release in releases:
+        if len(tracks) >= max_tracks:
+            break
+        try:
+            tracks.extend(filter_already_recommended(_release_tracks(release), state, "RELEASE RADAR"))
+        except Exception as exc:
+            logging.debug(f"[RELEASE RADAR] Could not get tracks for '{release.get('release_name')}': {exc}")
+    return _finish_recommendations(tracks[:max_tracks], state, "RELEASE RADAR")

@@ -328,5 +328,119 @@ class TestSanitizeFolderName(unittest.TestCase):
         self.assertEqual(sanitizeFolderName("a/b\\c"), "abc")
 
 
+class TestSanitizerParity(unittest.TestCase):
+    """PROCESS_FLOW rules M2/M6/M7/M8: the sanitizer script must match plex_utils."""
+
+    def _sanitizer(self):
+        import importlib.util
+
+        path = os.path.join(os.path.dirname(__file__), "..", "tools", "scripts", "sanitize_tracks.py")
+        spec = importlib.util.spec_from_file_location("sanitize_tracks", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_constants_match(self):
+        import plex_utils
+
+        san = self._sanitizer()
+        self.assertEqual(set(plex_utils.STRIP_WORDS), set(san.STRIP_WORDS))
+        self.assertEqual(set(plex_utils.SINGLE_ALIASES), set(san.SINGLE_ALIASES))
+        self.assertEqual(set(plex_utils.YOUTUBE_JUNK_TAGS), set(san.YOUTUBE_JUNK_TAGS))
+
+    def test_sanitize_functions_match(self):
+        import plex_utils
+
+        san = self._sanitizer()
+        for name in ("AC/DC", "rain_dead", "Tom & Jerry", "50 Cent", "ABBA gold", 'a#b %c @d! "e":f'):
+            self.assertEqual(plex_utils.sanitizeFilename(name), san.sanitize_name(name), name)
+
+
+class TestListenBrainzReplacements(unittest.TestCase):
+
+    def _history_item(self, ts, title):
+        from datetime import datetime
+
+        return MagicMock(originalTitle=None, grandparentTitle="Artist", parentTitle="",
+                         title=title, viewedAt=datetime.fromtimestamp(ts))
+
+    @patch("listenbrainz_utils.save_sync_state")
+    @patch("listenbrainz_utils._lb_post")
+    def test_listens_sent_oldest_first_and_timestamp_advances(self, mock_post, _save):
+        from listenbrainz_utils import _sync_listens
+
+        mock_post.return_value = MagicMock(status_code=200)
+        section = MagicMock()
+        section.history.return_value = [self._history_item(2000000000, "B"), self._history_item(1900000000, "A")]
+        state = {"lb_last_listen_timestamp": 0}
+
+        _sync_listens([section], "token", state)
+
+        payload = mock_post.call_args[0][2]["payload"]
+        self.assertEqual([p["track_metadata"]["track_name"] for p in payload], ["A", "B"])
+        self.assertNotIn("release_name", payload[0]["track_metadata"])
+        self.assertEqual(state["lb_last_listen_timestamp"], 2000000000)
+
+    @patch("listenbrainz_utils.save_sync_state")
+    @patch("listenbrainz_utils._lb_post")
+    def test_timestamp_kept_when_submission_fails(self, mock_post, _save):
+        from listenbrainz_utils import _sync_listens
+
+        mock_post.return_value.raise_for_status.side_effect = Exception("503")
+        section = MagicMock()
+        section.history.return_value = [self._history_item(2000000000, "A")]
+        state = {"lb_last_listen_timestamp": 5}
+
+        with self.assertRaises(Exception):
+            _sync_listens([section], "token", state)
+        self.assertEqual(state["lb_last_listen_timestamp"], 5)
+
+    @patch("listenbrainz_utils.save_sync_state")
+    @patch("listenbrainz_utils.load_sync_state", return_value={"recommendation_history": {}})
+    @patch("listenbrainz_utils.get_lb_playlist_tracks")
+    @patch("listenbrainz_utils._session.get")
+    def test_discover_uses_newest_weekly_exploration(self, mock_get, mock_tracks, _load, _save):
+        from listenbrainz_utils import generate_lb_discover_weekly
+
+        def playlist(mbid, patch_name, date):
+            return {"playlist": {
+                "identifier": f"https://listenbrainz.org/playlist/{mbid}", "date": date,
+                "extension": {"https://musicbrainz.org/doc/jspf#playlist": {
+                    "additional_metadata": {"algorithm_metadata": {"source_patch": patch_name}}}}}}
+
+        mock_get.return_value.json.return_value = {"playlists": [
+            playlist("jams", "weekly-jams", "2026-12-07"),
+            playlist("old", "weekly-exploration", "2026-11-30"),
+            playlist("new", "weekly-exploration", "2026-12-07"),
+        ]}
+        mock_tracks.return_value = [{"title": "T", "creator": "A", "album": "Al", "duration": 10.0}]
+
+        result = generate_lb_discover_weekly("user", "token")
+
+        mock_tracks.assert_called_once_with("new", "token", fetch_metadata=True)
+        self.assertEqual(result, [{"title": "T", "artist": "A", "album": "Al", "duration": 10.0}])
+
+    @patch("listenbrainz_utils.save_sync_state")
+    @patch("listenbrainz_utils.load_sync_state")
+    @patch("listenbrainz_utils._release_tracks")
+    @patch("listenbrainz_utils._session.get")
+    def test_release_radar_skips_cooled_down_releases_before_counting(self, mock_get, mock_release_tracks, mock_load, _save):
+        import time
+        from listenbrainz_utils import generate_lb_release_radar
+
+        mock_get.return_value.json.return_value = {"payload": {"releases": [
+            {"release_mbid": "old", "release_group_primary_type": "Album", "confidence": 9, "release_name": "Old"},
+            {"release_mbid": "new", "release_group_primary_type": "Single", "confidence": 1, "release_name": "New"},
+            {"release_mbid": "live", "release_group_primary_type": "Other", "confidence": 5, "release_name": "X"},
+        ]}}
+        mock_release_tracks.side_effect = lambda r: [{"title": f"{r['release_mbid']} {i}", "artist": "A"} for i in range(3)]
+        mock_load.return_value = {"recommendation_history": {f"a:old {i}": int(time.time()) for i in range(3)}}
+
+        result = generate_lb_release_radar("user", "token", max_tracks=2)
+
+        self.assertEqual([t["title"] for t in result], ["new 0", "new 1"])
+        self.assertEqual([c.args[0]["release_mbid"] for c in mock_release_tracks.call_args_list], ["old", "new"])
+
+
 if __name__ == "__main__":
     unittest.main()

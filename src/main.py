@@ -1,15 +1,16 @@
 """
 main.py - Entry point for Plex-Track-Manager
 
-Generates Discover Weekly and Release Radar playlists using Last.fm
-recommendations based on your Plex listening history, then downloads
-tracks via yt-dlp.
+Generates Discover Weekly and Release Radar playlists using ListenBrainz
+(or, if ListenBrainz is not configured, Last.fm) based on your Plex listening
+history, then downloads tracks via yt-dlp.
 """
 
 import os
 import logging
 import time
 
+from plexapi.exceptions import Unauthorized
 from plexapi.server import PlexServer
 from requests.exceptions import ConnectionError, ConnectTimeout
 
@@ -35,11 +36,16 @@ from listenbrainz_utils import (
     get_lb_playlist_tracks,
     remove_track_from_all_lb_playlists,
     get_plex_mbid_set,
+    sync_plex_to_lb,
+    generate_lb_discover_weekly,
+    generate_lb_release_radar,
 )
 
 VERSION = "0.7.7" # x-release-please-version
 
-log_level = os.environ.get("LOG_LEVEL", "INFO").upper()
+log_level = (os.environ.get("LOG_LEVEL") or "INFO").upper()
+if log_level not in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
+    log_level = "INFO"
 logging.basicConfig(
     format="%(asctime)s %(levelname)s: %(message)s",
     level=log_level,
@@ -68,6 +74,12 @@ def connect_plex(plex_url, plex_token, retries=5, delay=10):
             plex = PlexServer(plex_url, plex_token)
             logging.info("[PLEX] Connected to Plex server.")
             return plex
+        except Unauthorized:
+            logging.error(
+                f"[PLEX] {plex_url} rejected PLEX_TOKEN (401 Unauthorized). "
+                "The token is wrong, expired or revoked: set a new one and recreate the container."
+            )
+            return None
         except (ConnectionError, ConnectTimeout) as e:
             if attempt < retries:
                 logging.warning(f"[PLEX] Connection attempt {attempt}/{retries} failed: {e}. Retrying in {delay}s...")
@@ -77,14 +89,26 @@ def connect_plex(plex_url, plex_token, retries=5, delay=10):
                 return None
 
 
+def connect_lastfm():
+    """Return a Last.fm network, or None when Last.fm is not configured or login fails."""
+    credentials = [os.environ.get(name) for name in
+                   ("LASTFM_API_KEY", "LASTFM_API_SECRET", "LASTFM_USERNAME", "LASTFM_PASSWORD")]
+    if not all(credentials):
+        return None
+    network = get_lastfm_network(*credentials)
+    if network:
+        logging.info("[LASTFM] Connected to Last.fm.")
+    return network
+
+
 def main():
     plex_url = os.environ.get("PLEX_URL")
     plex_token = os.environ.get("PLEX_TOKEN")
-    music_path = os.environ.get("MUSIC_PATH", "/music")
+    music_path = os.environ.get("MUSIC_PATH") or "/music"
     lb_token = os.environ.get("LISTENBRAINZ_TOKEN", "")
     lb_username = os.environ.get("LISTENBRAINZ_USERNAME", "")
-    plex_json_path = os.environ.get("PLEX_PLAYLISTS_JSON", "/app/src/plex_playlists.json")
-    mb_cache_file = os.environ.get("MB_CACHE_FILE", "/data/mb_cache.json")
+    plex_json_path = os.environ.get("PLEX_PLAYLISTS_JSON") or "/app/src/plex_playlists.json"
+    mb_cache_file = os.environ.get("MB_CACHE_FILE") or "/data/mb_cache.json"
     unmatched_tracks_file = os.environ.get("UNMATCHED_TRACKS_JSON", "")
     if lb_token and not lb_username:
         logging.warning("[LB] LISTENBRAINZ_TOKEN set but LISTENBRAINZ_USERNAME not set. LB sync disabled.")
@@ -98,24 +122,12 @@ def main():
     if not plex:
         return
 
-    lastfm_api_key = os.environ.get("LASTFM_API_KEY")
-    lastfm_api_secret = os.environ.get("LASTFM_API_SECRET")
-    lastfm_username = os.environ.get("LASTFM_USERNAME")
-    lastfm_password = os.environ.get("LASTFM_PASSWORD")
-
-    if not all([lastfm_api_key, lastfm_api_secret, lastfm_username, lastfm_password]):
-        logging.error(
-            "[LASTFM] Last.fm credentials not set. "
-            "Need LASTFM_API_KEY, LASTFM_API_SECRET, LASTFM_USERNAME, LASTFM_PASSWORD. Exiting."
+    network = None if lb_token else connect_lastfm()
+    if not lb_token and not network:
+        logging.warning(
+            "[SYNC] Neither ListenBrainz nor Last.fm is available: "
+            "no recommendations, only 1-star cleanup will run."
         )
-        return
-
-    network = get_lastfm_network(lastfm_api_key, lastfm_api_secret, lastfm_username, lastfm_password)
-    if not network:
-        logging.error("[LASTFM] Failed to connect to Last.fm. Exiting.")
-        return
-
-    logging.info("[LASTFM] Connected to Last.fm.")
 
     seconds_to_wait = int(os.environ.get("SECONDS_TO_WAIT", "") or 3600)
     max_discover_tracks = int(os.environ.get("MAX_DISCOVER_TRACKS", "") or 20)
@@ -126,18 +138,25 @@ def main():
         try:
             reset_stats()
 
-            logging.info("\U0001F504 [SYNC] Syncing Plex to Last.fm...")
-            sync_plex_to_lastfm(plex, network)
+            discover_tracks, radar_tracks = [], []
+            if lb_token:
+                logging.info("\U0001F504 [SYNC] Syncing Plex to ListenBrainz...")
+                sync_plex_to_lb(plex, lb_token, mb_cache_file)
+                logging.info("\U0001F3B5 [DISCOVER WEEKLY] Generating playlist...")
+                discover_tracks = generate_lb_discover_weekly(lb_username, lb_token, max_tracks=max_discover_tracks)
+                logging.info("\U0001F4E1 [RELEASE RADAR] Generating playlist...")
+                radar_tracks = generate_lb_release_radar(
+                    lb_username, lb_token, max_tracks=max_radar_tracks, days_back=radar_days_back)
+            elif network:
+                logging.info("\U0001F504 [SYNC] Syncing Plex to Last.fm...")
+                sync_plex_to_lastfm(plex, network)
+                discover_tracks = generate_discover_weekly(network, max_tracks=max_discover_tracks)
+                radar_tracks = generate_release_radar(network, max_tracks=max_radar_tracks, days_back=radar_days_back)
 
-            logging.info("\U0001F3B5 [DISCOVER WEEKLY] Generating playlist...")
-            discover_tracks = generate_discover_weekly(network, max_tracks=max_discover_tracks)
             if discover_tracks:
                 ensure_local_files(discover_tracks, "Discover Weekly", music_path)
             else:
                 logging.info("\U0001F3B5 [DISCOVER WEEKLY] No new tracks to recommend")
-
-            logging.info("\U0001F4E1 [RELEASE RADAR] Generating playlist...")
-            radar_tracks = generate_release_radar(network, max_tracks=max_radar_tracks, days_back=radar_days_back)
             if radar_tracks:
                 ensure_local_files(radar_tracks, "Release Radar", music_path)
             else:
@@ -149,8 +168,6 @@ def main():
                 plex_track_set = build_plex_track_set(plex)
                 plex_mbid_set = get_plex_mbid_set()
                 check_lb_missing_tracks(plex_track_set, plex_mbid_set, lb_token, lb_username, music_path)
-            else:
-                logging.warning("[LB] LISTENBRAINZ_TOKEN not set - skipping ListenBrainz sync.")
 
             process_one_star_deletions(plex, lb_token, lb_username)
 
@@ -257,8 +274,8 @@ def process_one_star_deletions(plex, lb_token: str = "", lb_username: str = "") 
             artist = track_info.get("artist", "Unknown")
             title = track_info.get("title", "Unknown")
             try:
-                delete_plex_track(track_info["plex_track"], section.title)
-                total_deleted += 1
+                if delete_plex_track(track_info["plex_track"], section.title):
+                    total_deleted += 1
             except Exception as e:
                 logging.error(f"\U0001F5D1\uFE0F  [CLEANUP] Failed to delete: {e}")
 

@@ -1,14 +1,14 @@
 # Plex-Track-Manager
 
-Plex-Track-Manager syncs your Plex listening habits to Last.fm, generates **Discover Weekly** and **Release Radar** playlists from Last.fm recommendations, and downloads tracks using **yt-dlp**. Files are organized for seamless Plex Smart Playlist integration.
+Plex-Track-Manager syncs your Plex listening habits to ListenBrainz, generates **Discover Weekly** and **Release Radar** playlists from its recommendations, and downloads tracks using **yt-dlp**. Files are organized for seamless Plex Smart Playlist integration.
 
 ---
 
 ## How it works
 
-1. **Plex -> Last.fm sync**: At each cycle the app reads your Plex libraries, loves highly-rated tracks on Last.fm and scrobbles your recent play history.
-2. **Discover Weekly**: Using your Last.fm profile the app finds similar artists you don't listen to yet and picks their top tracks (max 20 by default).
-3. **Release Radar**: The app queries MusicBrainz for recent releases (last 30 days) from your favourite artists and collects the track listings.
+1. **Plex -> ListenBrainz sync**: At each cycle the app sends your recent play history to ListenBrainz and marks highly-rated tracks (4-5 stars) as loved.
+2. **Discover Weekly**: Takes tracks from your ListenBrainz "Weekly Exploration" playlist (max 20 by default).
+3. **Release Radar**: Takes your ListenBrainz fresh releases (last 30 days) and collects the track listings from MusicBrainz.
 4. **Download**: Missing tracks are downloaded from YouTube via yt-dlp (FLAC preferred, MP3 fallback).
 5. **ListenBrainz sync**: Plex playlists are pushed to ListenBrainz. Tracks in your LB playlists that are missing from Plex are downloaded automatically.
 6. **1-Star cleanup**: Tracks you rate 1-star in Plex are deleted from the library, filesystem, and all ListenBrainz playlists they appear in.
@@ -18,13 +18,14 @@ Plex-Track-Manager syncs your Plex listening habits to Last.fm, generates **Disc
 
 ## Features
 
-- **Last.fm integration** - Syncs loved tracks and scrobbles from Plex to Last.fm
-- **Discover Weekly** - Recommended tracks from similar artists (configurable count)
-- **Release Radar** - New releases from your favourite artists via MusicBrainz
+- **Listening sync** - Sends loved tracks and play history from Plex to ListenBrainz
+- **Discover Weekly** - Tracks recommended by ListenBrainz (configurable count)
+- **Release Radar** - New releases from artists you listen to
+- **Last.fm (optional)** - Used for the three features above only when ListenBrainz is not configured. Last.fm requires a Pro subscription for recommendations
 - **High-quality downloads** - FLAC preferred, MP3 fallback via yt-dlp
 - **Smart file organization** - `MUSIC_PATH/<Playlist>/<Artist>/<Album>/<Artist - Track>.flac`
 - **Intelligent caching** - Checks for existing FLAC/MP3 before downloading
-- **Metadata tagging** - Automatic artist, track and album tags via yt-dlp
+- **Metadata tagging** - Clean artist, track and album tags written after download (YouTube junk stripped)
 - **ListenBrainz integration** - Syncs Plex playlists to ListenBrainz and downloads tracks missing from Plex
 - **1-Star rating cleanup** - Delete unwanted tracks from Plex, disk, and all ListenBrainz playlists
 - **Continuous sync** - Runs in a loop with configurable wait time
@@ -40,10 +41,10 @@ Plex-Track-Manager syncs your Plex listening habits to Last.fm, generates **Disc
 | `PLEX_URL` | Full URL for your Plex server (e.g. `http://localhost:32400`). | Yes | |
 | `PLEX_TOKEN` | Your Plex authentication token. | Yes | |
 | `MUSIC_PATH` | Absolute path where music files are stored/downloaded. | Yes | `/music` |
-| `LASTFM_API_KEY` | Your Last.fm API key. | Yes | |
-| `LASTFM_API_SECRET` | Your Last.fm API secret. | Yes | |
-| `LASTFM_USERNAME` | Your Last.fm username. | Yes | |
-| `LASTFM_PASSWORD` | Your Last.fm password. | Yes | |
+| `LASTFM_API_KEY` | Last.fm API key. Ignored when ListenBrainz is configured. | No | |
+| `LASTFM_API_SECRET` | Last.fm API secret. | No | |
+| `LASTFM_USERNAME` | Last.fm username. | No | |
+| `LASTFM_PASSWORD` | Last.fm password. | No | |
 | `PREFER_FLAC` | Download FLAC when available, MP3 fallback (`true`/`false`). | No | `true` |
 | `SECONDS_TO_WAIT` | Seconds between sync cycles. | No | `3600` |
 | `LOG_LEVEL` | Python logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`). | No | `INFO` |
@@ -52,13 +53,17 @@ Plex-Track-Manager syncs your Plex listening habits to Last.fm, generates **Disc
 | `MAX_RADAR_TRACKS` | Maximum tracks in Release Radar playlist. | No | `20` |
 | `RADAR_DAYS_BACK` | How many days back to check for new releases. | No | `30` |
 | `RECOMMENDATION_COOLDOWN_DAYS` | Days before a previously recommended track can appear again in Discover Weekly or Release Radar. | No | `90` |
-| `SYNC_FULL_HISTORY` | On first run, scrobble entire Plex history to Last.fm (`true`/`false`). When `false`, only future plays are synced. | No | `true` |
-| `SYNC_STATE_FILE` | Path to the JSON file that stores sync state (scrobble timestamp, loved hashes, recommendation history). Must be on a persistent volume in Docker. | No | `/data/lastfm_sync_state.json` |
-| `LISTENBRAINZ_TOKEN` | Your ListenBrainz user token. If not set, all LB steps are skipped. | No | |
-| `LISTENBRAINZ_USERNAME` | Your ListenBrainz username. Required when token is set. | No | |
+| `SYNC_FULL_HISTORY` | On first run, send the entire Plex history to ListenBrainz (or Last.fm) (`true`/`false`). When `false`, only future plays are synced. | No | `true` |
+| `SYNC_STATE_FILE` | Path to the JSON file that stores sync state (last sent play, loved tracks, recommendation history). Must be on a persistent volume in Docker. The filename is historical; it is used for ListenBrainz too. | No | `/data/lastfm_sync_state.json` |
+| `LISTENBRAINZ_TOKEN` | Your ListenBrainz user token. If not set, all LB steps are skipped. | Recommended | |
+| `LISTENBRAINZ_USERNAME` | Your ListenBrainz username. Required when token is set. | Recommended | |
 | `PLEX_PLAYLISTS_JSON` | Path to a `plex_playlists.json` seed file used as an additional playlist source. | No | `/app/src/plex_playlists.json` |
 | `UNMATCHED_TRACKS_JSON` | Path to a directory where per-playlist JSON files of unmatched tracks are saved. One file per playlist, named `<playlist>.json`. Only written when there are tracks with no MBID match. | No | |
 | `MB_CACHE_FILE` | Path to persist the MusicBrainz MBID lookup cache between runs. Speeds up sync after the first cycle. Must be on a persistent volume in Docker. | No | `/data/mb_cache.json` |
+| `QUARANTINE_PATH` | Where downloads that fail validation (wrong video) are moved. | No | `<MUSIC_PATH>/_quarantine` |
+| `DURATION_TOLERANCE` | Seconds a download may differ from the expected track length before it is quarantined. | No | `300` |
+
+An empty value is treated as unset, so the default applies.
 
 ### Getting your ListenBrainz token
 
@@ -66,12 +71,9 @@ Plex-Track-Manager syncs your Plex listening habits to Last.fm, generates **Disc
 2. Go to **Settings** -> **Music Services & API** -> **User API Token**
 3. Copy the token value
 
-### Getting your Last.fm API credentials
+### Last.fm (optional fallback)
 
-1. Go to [Last.fm API](https://www.last.fm/api/account/create)
-2. Create a new application (name and description can be anything)
-3. Copy your **API Key** and **Shared Secret**
-4. Use your regular Last.fm username and password for authentication
+Since December 2026 Last.fm requires a [Pro subscription](https://support.last.fm/t/api-keys-will-require-pro-from-1st-december/121030) to create API keys and to use anything beyond scrobbling, so ListenBrainz is the default. If you have a working Pro key and do **not** configure ListenBrainz, set `LASTFM_API_KEY`, `LASTFM_API_SECRET`, `LASTFM_USERNAME` and `LASTFM_PASSWORD` and the app will sync, love and build both playlists through Last.fm instead. When ListenBrainz is configured the Last.fm variables are ignored.
 
 ### Getting your Plex token
 
@@ -91,10 +93,8 @@ Plex-Track-Manager syncs your Plex listening habits to Last.fm, generates **Disc
 export PLEX_URL="http://localhost:32400"
 export PLEX_TOKEN="your_plex_token"
 export MUSIC_PATH="/data/Music"
-export LASTFM_API_KEY="your_api_key"
-export LASTFM_API_SECRET="your_api_secret"
-export LASTFM_USERNAME="your_username"
-export LASTFM_PASSWORD="your_password"
+export LISTENBRAINZ_TOKEN="your_lb_token"
+export LISTENBRAINZ_USERNAME="your_lb_username"
 
 python src/main.py
 ````
@@ -107,10 +107,6 @@ docker run -d \
   -e PLEX_URL="http://plex:32400" \
   -e PLEX_TOKEN="your_plex_token" \
   -e MUSIC_PATH="/music" \
-  -e LASTFM_API_KEY="your_api_key" \
-  -e LASTFM_API_SECRET="your_api_secret" \
-  -e LASTFM_USERNAME="your_username" \
-  -e LASTFM_PASSWORD="your_password" \
   -e PREFER_FLAC="true" \
   -e LOG_LEVEL="INFO" \
   -e LISTENBRAINZ_TOKEN="your_lb_token" \
@@ -179,9 +175,24 @@ The app auto-detects all music-type libraries in Plex and scans each one.
 
 ---
 
-## ListenBrainz Playlist Sync
+## ListenBrainz Listening Sync and Recommendations
 
 When `LISTENBRAINZ_TOKEN` and `LISTENBRAINZ_USERNAME` are set, every sync cycle will:
+
+1. Send new Plex plays (server owner only) to ListenBrainz as listens. The first run sends your full history unless `SYNC_FULL_HISTORY=false`.
+2. Mark tracks rated 4-5 stars in Plex as loved on ListenBrainz (matched by MusicBrainz MBID; tracks with no match are skipped).
+3. **Discover Weekly**: take up to `MAX_DISCOVER_TRACKS` tracks you have not been offered recently from your newest ListenBrainz "Weekly Exploration" playlist. ListenBrainz generates that playlist weekly once it has enough listening history; until then this step logs a notice and skips.
+4. **Release Radar**: read your ListenBrainz fresh releases from the last `RADAR_DAYS_BACK` days (albums, singles and EPs), fetch their track lists from MusicBrainz and take up to `MAX_RADAR_TRACKS` new tracks.
+
+Tracks offered in either playlist are remembered for `RECOMMENDATION_COOLDOWN_DAYS`, so each cycle only downloads tracks you have not seen yet.
+
+If you already imported your Last.fm history into ListenBrainz, set `SYNC_FULL_HISTORY=false` before the first run to avoid duplicate listens.
+
+---
+
+## ListenBrainz Playlist Sync
+
+With the same two variables set, every sync cycle will also:
 
 1. Read playlists from the live Plex server (and optionally from `PLEX_PLAYLISTS_JSON`)
 2. Create any playlist on ListenBrainz that does not exist yet
@@ -215,16 +226,21 @@ MBID lookups are cached in memory and optionally persisted to `MB_CACHE_FILE`. T
 
 ### No recommendations generated
 
-- Make sure your Last.fm profile has listening data
+- ListenBrainz only creates "Weekly Exploration" once it has enough listening history. You can import past scrobbles on its website
 - Check that Plex has play history (Settings -> Manage Libraries -> show activity)
 - Increase `RADAR_DAYS_BACK` if Release Radar is empty
-- Run with `LOG_LEVEL=DEBUG` to see Last.fm API responses
+- Run with `LOG_LEVEL=DEBUG` for detailed output
 
-### Last.fm sync issues
+### ListenBrainz sync issues
 
-- Verify your credentials: log in at last.fm with the same username/password
-- Check your API key is valid at [Last.fm API](https://www.last.fm/api)
+- `401`/`403` errors: check `LISTENBRAINZ_TOKEN` (Settings -> Music Services & API on listenbrainz.org) and that `LISTENBRAINZ_USERNAME` is spelled exactly as on your profile
+- "Listen rejected": the play had no artist or title in Plex, or a timestamp ListenBrainz does not accept; it is skipped and logged
 - Make sure your Plex libraries have music-type sections
+
+### Last.fm errors
+
+- `Invalid method signature supplied`: `LASTFM_API_SECRET` does not match `LASTFM_API_KEY`, or has stray quotes
+- Error code `33` or recommendation calls failing: your Last.fm account needs an active Pro subscription for anything beyond scrobbling. Switch to ListenBrainz
 
 ---
 
@@ -232,8 +248,8 @@ MBID lookups are cached in memory and optionally persisted to `MB_CACHE_FILE`. T
 
 - Python 3.11+
 - `plexapi` (Plex server integration)
-- `pylast` (Last.fm API client)
-- `musicbrainzngs` (MusicBrainz API for release detection)
+- `pylast` (Last.fm API client, only used for the optional fallback)
+- `musicbrainzngs` (MusicBrainz API for release track lists)
 - `yt-dlp` (YouTube downloader, system package)
 - `youtube-search-python` (YouTube search)
 - `mutagen` (Audio metadata handling)
@@ -256,11 +272,9 @@ pip install -r requirements.txt
 - `generate_spotify_token.py`
 
 **New:**
-- Last.fm integration for music taste profiling
-- MusicBrainz integration for new release detection
+- ListenBrainz integration for listening history, loved tracks and recommendations (Last.fm available as an optional fallback)
+- MusicBrainz integration for release track lists
 - Auto-generated Discover Weekly and Release Radar playlists
-- Plex play history scrobbling to Last.fm
-- Automatic loved-track sync from Plex to Last.fm
 
 **What stays the same:**
 - yt-dlp download engine
@@ -272,8 +286,8 @@ pip install -r requirements.txt
 
 **Migration steps:**
 1. Remove all `SPOTIPY_*` and `SPOTIFY_*` environment variables
-2. Create a Last.fm account and API key
-3. Add `LASTFM_API_KEY`, `LASTFM_API_SECRET`, `LASTFM_USERNAME`, `LASTFM_PASSWORD`
+2. Create a ListenBrainz account and copy your user token
+3. Add `LISTENBRAINZ_TOKEN` and `LISTENBRAINZ_USERNAME`
 4. Delete old cache files (`spotify_playlists.json`)
 5. Create Plex Smart Playlists for `Discover Weekly` and `Release Radar`
 6. Existing downloaded music files are unaffected

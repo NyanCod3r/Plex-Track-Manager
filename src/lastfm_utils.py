@@ -14,19 +14,22 @@ Key functions:
 """
 
 import logging
-import json
-import os
 import time
 from datetime import datetime, timedelta
 
 import pylast
 import musicbrainzngs
 
+from common_utils import (
+    load_sync_state,
+    save_sync_state,
+    filter_already_recommended,
+    record_recommended_tracks,
+)
+
 musicbrainzngs.set_useragent("Plex-Track-Manager", "0.3.0", "https://github.com/NyanCod3r/Plex-Track-Manager")
 logging.getLogger("musicbrainzngs").setLevel(logging.WARNING)
 logging.getLogger("pylast").setLevel(logging.WARNING)
-
-SYNC_STATE_FILE = os.environ.get("SYNC_STATE_FILE", "") or "/data/lastfm_sync_state.json"
 
 
 def get_lastfm_network(api_key, api_secret, username, password):
@@ -49,68 +52,12 @@ def get_lastfm_network(api_key, api_secret, username, password):
         return None
 
 
-def _load_sync_state():
-    if os.path.exists(SYNC_STATE_FILE):
-        try:
-            with open(SYNC_STATE_FILE, "r") as fh:
-                return json.load(fh)
-        except Exception:
-            pass
-    sync_full_history = os.environ.get("SYNC_FULL_HISTORY", "true").lower() in ["true", "1", "yes"]
-    default_ts = 0 if sync_full_history else int(time.time())
-    return {"last_scrobble_timestamp": default_ts, "loved_hashes": [], "recommendation_history": {}}
-
-
-def _save_sync_state(state):
-    state_dir = os.path.dirname(SYNC_STATE_FILE)
-    if state_dir:
-        os.makedirs(state_dir, exist_ok=True)
-    with open(SYNC_STATE_FILE, "w") as fh:
-        json.dump(state, fh, indent=2)
-
-
-def _track_hash(artist: str, title: str) -> str:
-    return f"{artist}:{title}".lower().strip()
-
-
-def _get_recommendation_history(state: dict) -> dict:
-    return state.get("recommendation_history", {})
-
-
-def _record_recommended_tracks(state: dict, tracks: list):
-    history = state.get("recommendation_history", {})
-    now = int(time.time())
-    for track in tracks:
-        h = _track_hash(track.get("artist", ""), track.get("title", ""))
-        history[h] = now
-    state["recommendation_history"] = history
-
-
-def _filter_already_recommended(tracks: list, state: dict, playlist_label: str) -> list:
-    cooldown_days = int(os.environ.get("RECOMMENDATION_COOLDOWN_DAYS", "") or 90)
-    cooldown_seconds = cooldown_days * 86400
-    now = int(time.time())
-    history = _get_recommendation_history(state)
-    filtered = []
-    skipped = 0
-    for track in tracks:
-        h = _track_hash(track.get("artist", ""), track.get("title", ""))
-        last_recommended = history.get(h)
-        if last_recommended and (now - last_recommended) < cooldown_seconds:
-            skipped += 1
-            continue
-        filtered.append(track)
-    if skipped:
-        logging.debug(f"\U0001F504 [{playlist_label}] Skipped {skipped} recently recommended tracks (cooldown: {cooldown_days}d)")
-    return filtered
-
-
 def sync_plex_to_lastfm(plex, network):
     """
     Push loved tracks (4-5 star ratings) and recent play history from all
     Plex music libraries to Last.fm.
     """
-    state = _load_sync_state()
+    state = load_sync_state()
 
     music_sections = [s for s in plex.library.sections() if s.type == "artist"]
     if not music_sections:
@@ -177,7 +124,7 @@ def sync_plex_to_lastfm(plex, network):
     logging.info(f"\U0001F504 [SYNC] Done - loved {loved_count}, scrobbled {scrobble_count}/{total_history} tracks"
                  + (f", {scrobble_errors} errors" if scrobble_errors else ""))
 
-    _save_sync_state(state)
+    save_sync_state(state)
 
 
 def generate_discover_weekly(network, max_tracks=20):
@@ -235,10 +182,10 @@ def generate_discover_weekly(network, max_tracks=20):
 
     logging.debug(f"\U0001F3B5 [DISCOVER WEEKLY] Generated playlist with {len(tracks)} candidates")
 
-    state = _load_sync_state()
-    filtered = _filter_already_recommended(tracks[:max_tracks], state, "DISCOVER WEEKLY")
-    _record_recommended_tracks(state, filtered)
-    _save_sync_state(state)
+    state = load_sync_state()
+    filtered = filter_already_recommended(tracks[:max_tracks], state, "DISCOVER WEEKLY")
+    record_recommended_tracks(state, filtered)
+    save_sync_state(state)
 
     logging.info(f"\U0001F3B5 [DISCOVER WEEKLY] Final playlist: {len(filtered)} tracks")
     return filtered
@@ -343,10 +290,10 @@ def generate_release_radar(network, max_tracks=20, days_back=30):
 
     logging.debug(f"\U0001F4E1 [RELEASE RADAR] Generated playlist with {len(tracks)} candidates")
 
-    state = _load_sync_state()
-    filtered = _filter_already_recommended(tracks[:max_tracks], state, "RELEASE RADAR")
-    _record_recommended_tracks(state, filtered)
-    _save_sync_state(state)
+    state = load_sync_state()
+    filtered = filter_already_recommended(tracks[:max_tracks], state, "RELEASE RADAR")
+    record_recommended_tracks(state, filtered)
+    save_sync_state(state)
 
     logging.info(f"\U0001F4E1 [RELEASE RADAR] Final playlist: {len(filtered)} tracks")
     return filtered
