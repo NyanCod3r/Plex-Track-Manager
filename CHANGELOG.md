@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.0](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.8.0...v0.9.0) (2026-12-08)
+
+
+### Features
+
+* step-by-step logging and resumable loved-track sync ([6d081c9](https://github.com/NyanCod3r/Plex-Track-Manager/commit/6d081c95e31a181a5d1aec4f216d80cfaafb7219))
+
 ## [0.8.0](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.7.8...v0.8.0) (2026-12-08)
 
 
