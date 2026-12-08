@@ -101,6 +101,12 @@ def connect_lastfm():
     return network
 
 
+def log_step(number: int, total: int, title: str) -> None:
+    """Print a visible header so the log shows which part of the cycle is running."""
+    logging.info("")
+    logging.info(f"\u2501\u2501 [{number}/{total}] {title} " + "\u2501" * max(0, 44 - len(title)))
+
+
 def main():
     plex_url = os.environ.get("PLEX_URL")
     plex_token = os.environ.get("PLEX_TOKEN")
@@ -134,44 +140,62 @@ def main():
     max_radar_tracks = int(os.environ.get("MAX_RADAR_TRACKS", "") or 20)
     radar_days_back = int(os.environ.get("RADAR_DAYS_BACK", "") or 30)
 
+    total_steps = 6 if lb_token else 4
+    cycle = 0
     while True:
         try:
+            cycle += 1
+            cycle_start = time.time()
             reset_stats()
+            logging.info(f"\U0001F501 [CYCLE {cycle}] Starting sync cycle")
 
             discover_tracks, radar_tracks = [], []
             if lb_token:
-                logging.info("\U0001F504 [SYNC] Syncing Plex to ListenBrainz...")
+                log_step(1, total_steps, "Plex \u2192 ListenBrainz: listens and loved tracks")
                 sync_plex_to_lb(plex, lb_token, mb_cache_file)
-                logging.info("\U0001F3B5 [DISCOVER WEEKLY] Generating playlist...")
+                log_step(2, total_steps, "Discover Weekly")
                 discover_tracks = generate_lb_discover_weekly(lb_username, lb_token, max_tracks=max_discover_tracks)
-                logging.info("\U0001F4E1 [RELEASE RADAR] Generating playlist...")
-                radar_tracks = generate_lb_release_radar(
-                    lb_username, lb_token, max_tracks=max_radar_tracks, days_back=radar_days_back)
             elif network:
-                logging.info("\U0001F504 [SYNC] Syncing Plex to Last.fm...")
+                log_step(1, total_steps, "Plex \u2192 Last.fm: scrobbles and loved tracks")
                 sync_plex_to_lastfm(plex, network)
+                log_step(2, total_steps, "Discover Weekly")
                 discover_tracks = generate_discover_weekly(network, max_tracks=max_discover_tracks)
-                radar_tracks = generate_release_radar(network, max_tracks=max_radar_tracks, days_back=radar_days_back)
+            else:
+                log_step(1, total_steps, "Listening sync (skipped: no ListenBrainz or Last.fm)")
+                log_step(2, total_steps, "Discover Weekly (skipped)")
 
             if discover_tracks:
                 ensure_local_files(discover_tracks, "Discover Weekly", music_path)
-            else:
+            elif lb_token or network:
                 logging.info("\U0001F3B5 [DISCOVER WEEKLY] No new tracks to recommend")
+
+            if lb_token:
+                log_step(3, total_steps, "Release Radar")
+                radar_tracks = generate_lb_release_radar(
+                    lb_username, lb_token, max_tracks=max_radar_tracks, days_back=radar_days_back)
+            elif network:
+                log_step(3, total_steps, "Release Radar")
+                radar_tracks = generate_release_radar(network, max_tracks=max_radar_tracks, days_back=radar_days_back)
+            else:
+                log_step(3, total_steps, "Release Radar (skipped)")
+
             if radar_tracks:
                 ensure_local_files(radar_tracks, "Release Radar", music_path)
-            else:
+            elif lb_token or network:
                 logging.info("\U0001F4E1 [RELEASE RADAR] No new releases found")
 
             if lb_token:
-                logging.info("\U0001F3B5 [LB] Syncing Plex playlists to ListenBrainz...")
+                log_step(4, total_steps, "Plex playlists \u2192 ListenBrainz")
                 sync_playlists_to_lb(plex, plex_json_path, lb_token, lb_username, mb_cache_file, unmatched_tracks_file)
+                log_step(5, total_steps, "ListenBrainz playlists \u2192 Plex downloads")
                 plex_track_set = build_plex_track_set(plex)
                 plex_mbid_set = get_plex_mbid_set()
                 check_lb_missing_tracks(plex_track_set, plex_mbid_set, lb_token, lb_username, music_path)
 
+            log_step(total_steps, total_steps, "1-star cleanup")
             process_one_star_deletions(plex, lb_token, lb_username)
 
-            print_sync_recap()
+            print_sync_recap(time.time() - cycle_start)
 
             logging.info(f"\U000023F3 [SLEEP] Waiting {seconds_to_wait}s before next sync cycle...")
             time.sleep(seconds_to_wait)
