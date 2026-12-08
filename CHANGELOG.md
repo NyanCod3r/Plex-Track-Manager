@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.0](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.7.8...v0.8.0) (2026-12-08)
+
+
+### Features
+
+* use ListenBrainz for listening sync and recommendations, make Last.fm optional ([0491074](https://github.com/NyanCod3r/Plex-Track-Manager/commit/04910746f98bcb83f092e848b387205b541ba393))
+
 ## [0.7.8](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.7.7...v0.7.8) (2026-09-12)
 
 
