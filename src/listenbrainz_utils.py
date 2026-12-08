@@ -192,13 +192,8 @@ def get_lb_playlists(lb_username: str, lb_token: str) -> List[Dict]:
     offset = 0
     page_size = 25
     while True:
-        url = f"{LB_API_BASE}/1/user/{lb_username}/playlists"
-        resp = _session.get(
-            url,
-            headers=_lb_headers(lb_token),
-            params={"count": page_size, "offset": offset},
-            timeout=30,
-        )
+        resp = _lb_request("GET", f"/1/user/{lb_username}/playlists", lb_token,
+                           params={"count": page_size, "offset": offset})
         resp.raise_for_status()
         data = resp.json()
         batch = data.get("playlists", [])
@@ -234,13 +229,8 @@ def get_lb_playlist_tracks(playlist_mbid: str, lb_token: str, fetch_metadata: bo
     Set fetch_metadata=True to have LB populate title/creator/album from MusicBrainz.
     Without it, title and creator may be empty for MBID-only track entries.
     """
-    url = f"{LB_API_BASE}/1/playlist/{playlist_mbid}"
-    resp = _session.get(
-        url,
-        headers=_lb_headers(lb_token),
-        params={"fetch_metadata": "true" if fetch_metadata else "false"},
-        timeout=30,
-    )
+    resp = _lb_request("GET", f"/1/playlist/{playlist_mbid}", lb_token,
+                       params={"fetch_metadata": "true" if fetch_metadata else "false"})
     resp.raise_for_status()
     data = resp.json()
     raw_tracks = data.get("playlist", {}).get("track", [])
@@ -292,12 +282,7 @@ def create_lb_playlist(lb_token: str, title: str) -> Optional[str]:
             },
         }
     }
-    resp = _session.post(
-        f"{LB_API_BASE}/1/playlist/create",
-        headers=_lb_headers(lb_token),
-        json=body,
-        timeout=30,
-    )
+    resp = _lb_post("/1/playlist/create", lb_token, body)
     resp.raise_for_status()
     return resp.json().get("playlist_mbid")
 
@@ -327,12 +312,7 @@ def add_tracks_to_lb_playlist(playlist_mbid: str, lb_token: str, tracks: list, u
     for i in range(0, len(jspf_tracks), MAX_TRACKS_PER_ADD):
         chunk = jspf_tracks[i:i + MAX_TRACKS_PER_ADD]
         body = {"playlist": {"track": chunk}}
-        resp = _session.post(
-            f"{LB_API_BASE}/1/playlist/{playlist_mbid}/item/add",
-            headers=_lb_headers(lb_token),
-            json=body,
-            timeout=30,
-        )
+        resp = _lb_post(f"/1/playlist/{playlist_mbid}/item/add", lb_token, body)
         resp.raise_for_status()
         if len(jspf_tracks) > MAX_TRACKS_PER_ADD:
             time.sleep(0.5)
@@ -346,12 +326,7 @@ def remove_track_from_lb_playlist(playlist_mbid: str, lb_token: str, track_index
     Returns True on success, raises on failure.
     """
     body = {"index": track_index, "count": 1}
-    resp = _session.post(
-        f"{LB_API_BASE}/1/playlist/{playlist_mbid}/item/delete",
-        headers=_lb_headers(lb_token),
-        json=body,
-        timeout=30,
-    )
+    resp = _lb_post(f"/1/playlist/{playlist_mbid}/item/delete", lb_token, body)
     resp.raise_for_status()
     return True
 
@@ -440,6 +415,11 @@ def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: 
     try:
         existing_list = get_lb_playlists(lb_username, lb_token)
         existing = {pl["title"]: pl["mbid"] for pl in existing_list}
+        titles = [pl["title"] for pl in existing_list]
+        for title in sorted({t for t in titles if titles.count(t) > 1}):
+            urls = ", ".join(f"https://listenbrainz.org/playlist/{pl['mbid']}" for pl in existing_list if pl["title"] == title)
+            logging.warning(f"[LB] {titles.count(title)} playlists on ListenBrainz share the title '{title}': {urls}. "
+                            "Only the last one is kept in sync; delete the others on listenbrainz.org")
     except Exception as exc:
         logging.error(f"[LB] Could not fetch existing LB playlists: {exc}")
         return {"created": 0, "updated": 0, "skipped": 0, "errors": 1}
@@ -497,14 +477,23 @@ def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: 
     return {"created": created, "updated": updated, "skipped": skipped, "errors": errors}
 
 
-def _lb_post(path: str, lb_token: str, body: dict) -> requests.Response:
-    """POST to ListenBrainz, waiting out rate limits. The caller checks the status."""
-    for _ in range(3):
-        resp = _session.post(f"{LB_API_BASE}{path}", headers=_lb_headers(lb_token), json=body, timeout=30)
+def _lb_request(method: str, path: str, lb_token: str, timeout: int = 30, **kwargs) -> requests.Response:
+    """
+    Call the ListenBrainz API, waiting out 429 rate limits (30 requests per
+    10 seconds). The caller checks the status.
+    """
+    for _ in range(4):
+        resp = _session.request(method, f"{LB_API_BASE}{path}", headers=_lb_headers(lb_token), timeout=timeout, **kwargs)
         if resp.status_code != 429:
             break
-        time.sleep(int(resp.headers.get("X-RateLimit-Reset-In", 10)) + 1)
+        wait = int(resp.headers.get("X-RateLimit-Reset-In", 10)) + 1
+        logging.debug(f"[LB] Rate limited on {path}, waiting {wait}s")
+        time.sleep(wait)
     return resp
+
+
+def _lb_post(path: str, lb_token: str, body: dict) -> requests.Response:
+    return _lb_request("POST", path, lb_token, json=body)
 
 
 def _to_listen(item) -> Optional[dict]:
@@ -653,12 +642,7 @@ def _finish_recommendations(tracks: list, state: dict, label: str) -> list:
 def generate_lb_discover_weekly(lb_username: str, lb_token: str, max_tracks: int = 20) -> list:
     """Build 'Discover Weekly' from the newest ListenBrainz 'Weekly Exploration' playlist."""
     try:
-        resp = _session.get(
-            f"{LB_API_BASE}/1/user/{lb_username}/playlists/createdfor",
-            headers=_lb_headers(lb_token),
-            params={"count": 50},
-            timeout=30,
-        )
+        resp = _lb_request("GET", f"/1/user/{lb_username}/playlists/createdfor", lb_token, params={"count": 50})
         resp.raise_for_status()
         weekly = []
         for entry in resp.json().get("playlists", []):
@@ -713,12 +697,8 @@ def _release_tracks(release: dict) -> list:
 def generate_lb_release_radar(lb_username: str, lb_token: str, max_tracks: int = 20, days_back: int = 30) -> list:
     """Build 'Release Radar' from the ListenBrainz fresh releases for the user's artists."""
     try:
-        resp = _session.get(
-            f"{LB_API_BASE}/1/user/{lb_username}/fresh_releases",
-            headers=_lb_headers(lb_token),
-            params={"past": "true", "future": "false", "days": min(max(days_back, 1), 90)},
-            timeout=60,
-        )
+        resp = _lb_request("GET", f"/1/user/{lb_username}/fresh_releases", lb_token, timeout=60,
+                           params={"past": "true", "future": "false", "days": min(max(days_back, 1), 90)})
         resp.raise_for_status()
         releases = resp.json().get("payload", {}).get("releases", [])
     except Exception as exc:
