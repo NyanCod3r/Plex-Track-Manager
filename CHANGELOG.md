@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.1](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.9.0...v0.9.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* trigger Plex scans after downloads, warn on unmounted paths, respect LB rate limits ([c700ada](https://github.com/NyanCod3r/Plex-Track-Manager/commit/c700ada45f61c6a419734c4dc6aa30862ec18f83))
+
 ## [0.9.0](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.8.0...v0.9.0) (2026-12-08)
 
 
