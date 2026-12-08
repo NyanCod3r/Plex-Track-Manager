@@ -839,12 +839,12 @@ def track_deletion_failure():
     download_stats["delete_failures"] += 1
 
 
-def print_sync_recap():
+def print_sync_recap(elapsed: float = None):
     sep = "=" * 52
     lines = [
         "",
         f"\U0001F4CA {sep}",
-        "\U0001F4CA  SYNC CYCLE RECAP",
+        "\U0001F4CA  SYNC CYCLE RECAP" + (f"  ({int(elapsed) // 60}m {int(elapsed) % 60:02d}s)" if elapsed is not None else ""),
         f"\U0001F4CA {sep}",
         f"  \U0001F4E5 Downloads:  {download_stats['downloads_successful']}/{download_stats['downloads_attempted']} successful",
         f"  \U0001F5D1\uFE0F  Deleted:    {download_stats['tracks_deleted']} tracks",

@@ -542,46 +542,85 @@ def _sync_listens(music_sections: list, lb_token: str, state: dict) -> None:
         full_history = (os.environ.get("SYNC_FULL_HISTORY") or "true").lower() in ["true", "1", "yes"]
         state["lb_last_listen_timestamp"] = 0 if full_history else int(time.time())
     min_date = datetime.fromtimestamp(state["lb_last_listen_timestamp"] + 1)
+    logging.info(f"[LB] Reading Plex play history since {min_date:%Y-%m-%d %H:%M} (server owner only)...")
 
     # Read every library before submitting: if one fails, the timestamp must not
     # move past plays that were never read.
     listens = []
     for section in music_sections:
-        listens.extend(filter(None, (_to_listen(i) for i in section.history(mindate=min_date))))
+        history = section.history(mindate=min_date)
+        usable = list(filter(None, (_to_listen(i) for i in history)))
+        logging.info(f"[LB] Library '{section.title}': {len(history)} plays, {len(usable)} usable")
+        listens.extend(usable)
     listens.sort(key=lambda listen: listen["listened_at"])
 
+    if not listens:
+        logging.info("[LB] No new plays to send")
+        return
+    batches = range(0, len(listens), LISTENS_PER_REQUEST)
+    logging.info(f"[LB] Sending {len(listens)} listens in {len(batches)} batch(es)...")
     sent = 0
-    for i in range(0, len(listens), LISTENS_PER_REQUEST):
+    for n, i in enumerate(batches, 1):
         batch = listens[i:i + LISTENS_PER_REQUEST]
         sent += _submit_listens(lb_token, batch)
         state["lb_last_listen_timestamp"] = batch[-1]["listened_at"]
         save_sync_state(state)
+        if len(batches) > 1:
+            logging.info(f"[LB] Listens batch {n}/{len(batches)} sent ({sent} accepted so far)")
     logging.info(f"[LB] Sent {sent}/{len(listens)} listens")
 
 
-def _sync_loved(music_sections: list, lb_token: str, state: dict) -> None:
+PROGRESS_INTERVAL = 30  # seconds between progress log lines during long steps
+
+
+def _sync_loved(music_sections: list, lb_token: str, state: dict, mb_cache_file: str = "") -> None:
     loved_hashes = set(state.get("lb_loved_hashes", []))
-    count = 0
+
+    pending = []
+    rated = 0
     for section in music_sections:
         for track in section.searchTracks(filters={"userRating>>=": 8}):
             if not (track.userRating and track.userRating >= 8.0):
                 continue
+            rated += 1
             # originalTitle is the track artist on compilations; grandparentTitle the album artist.
             artist = getattr(track, "originalTitle", None) or getattr(track, "grandparentTitle", None) or ""
             track_hash = f"{artist}:{track.title}".lower()
-            if track_hash in loved_hashes:
-                continue
-            mbid = _lookup_mbid(artist, track.title)
-            if not mbid:
-                continue
+            if track_hash not in loved_hashes:
+                pending.append((artist, track.title, track_hash))
+
+    uncached = sum(1 for a, t, _ in pending if (_normalize(a), _normalize(t)) not in _mb_cache)
+    logging.info(f"[LB] {rated} tracks rated 4-5 stars, {rated - len(pending)} already loved, {len(pending)} to process")
+    if uncached:
+        logging.info(f"[LB] {uncached} need a MusicBrainz lookup at 1 req/s: up to ~{uncached * 2 // 60 + 1} min, "
+                     "progress is logged every 30s and cached, so a restart resumes where it left off")
+
+    loved = no_mbid = rejected = 0
+    last_report = last_save = time.time()
+    for i, (artist, title, track_hash) in enumerate(pending, 1):
+        mbid = _lookup_mbid(artist, title)
+        if not mbid:
+            no_mbid += 1
+        else:
             resp = _lb_post("/1/feedback/recording-feedback", lb_token, {"recording_mbid": mbid, "score": 1})
-            if not resp.ok:
-                logging.debug(f"[LB] Could not love '{artist} - {track.title}': {resp.text[:200]}")
-                continue
-            loved_hashes.add(track_hash)
-            state["lb_loved_hashes"] = list(loved_hashes)
-            count += 1
-    logging.info(f"[LB] Loved {count} new tracks")
+            if resp.ok:
+                loved_hashes.add(track_hash)
+                state["lb_loved_hashes"] = list(loved_hashes)
+                loved += 1
+            else:
+                rejected += 1
+                logging.debug(f"[LB] Could not love '{artist} - {title}': {resp.text[:200]}")
+        now = time.time()
+        if now - last_report >= PROGRESS_INTERVAL:
+            logging.info(f"[LB] Loving tracks: {i}/{len(pending)} done ({loved} loved, {no_mbid} without MBID)")
+            last_report = now
+        if now - last_save >= 60:
+            _save_mb_cache(mb_cache_file)
+            save_sync_state(state)
+            last_save = now
+    logging.info(f"[LB] Loved {loved} new tracks"
+                 + (f", {no_mbid} skipped (no MusicBrainz match)" if no_mbid else "")
+                 + (f", {rejected} rejected by ListenBrainz" if rejected else ""))
 
 
 def sync_plex_to_lb(plex, lb_token: str, mb_cache_file: str = "") -> None:
@@ -596,7 +635,7 @@ def sync_plex_to_lb(plex, lb_token: str, mb_cache_file: str = "") -> None:
 
     _load_mb_cache(mb_cache_file)
     try:
-        _sync_loved(music_sections, lb_token, state)
+        _sync_loved(music_sections, lb_token, state, mb_cache_file)
     except Exception as exc:
         logging.error(f"[LB] Could not send loved tracks: {exc}")
     _save_mb_cache(mb_cache_file)
