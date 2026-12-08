@@ -36,6 +36,41 @@ def retry_with_backoff(func, *args, max_retries=5, **kwargs):
     raise Exception("Max retries exceeded")
 
 
+def _mount_point(path: str) -> str:
+    """Return the mount point that holds *path* (the longest one from /proc/mounts), or '' if unknown."""
+    try:
+        with open("/proc/mounts") as fh:
+            mounts = [line.split()[1].replace("\\040", " ") for line in fh if len(line.split()) > 1]
+    except OSError:
+        return ""
+    path = os.path.abspath(path)
+    best = ""
+    for mount in mounts:
+        if path == mount or path.startswith(mount.rstrip("/") + "/"):
+            if len(mount) > len(best):
+                best = mount
+    return best
+
+
+def warn_if_not_mounted(path: str, what: str) -> bool:
+    """
+    In Docker, warn when *path* lives on the container's own filesystem rather
+    than a mounted volume: files written there are invisible to Plex and lost
+    when the container is recreated. Returns True when the path looks mounted.
+    """
+    if not path or not os.path.exists("/.dockerenv"):
+        return True
+    mount = _mount_point(path)
+    if mount in ("", "/"):
+        logging.warning(
+            f"\u26A0\uFE0F  [CONFIG] {what} '{path}' is NOT on a mounted volume: it lives inside the container, "
+            "Plex cannot see it and it is lost when the container is recreated. "
+            "Set it to the container-side path of a volume mount (the right-hand side of '-v host:container')."
+        )
+        return False
+    return True
+
+
 def load_sync_state():
     if os.path.exists(SYNC_STATE_FILE):
         try:

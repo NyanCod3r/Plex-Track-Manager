@@ -10,6 +10,7 @@ import os
 import logging
 import time
 
+from common_utils import warn_if_not_mounted, SYNC_STATE_FILE
 from plexapi.exceptions import Unauthorized
 from plexapi.server import PlexServer
 from requests.exceptions import ConnectionError, ConnectTimeout
@@ -27,6 +28,7 @@ from plex_utils import (
     print_sync_recap,
     ensure_local_files,
     build_plex_track_set,
+    trigger_plex_scan,
     normalize_for_matching,
     clean_track_title,
 )
@@ -128,6 +130,11 @@ def main():
     if not plex:
         return
 
+    warn_if_not_mounted(music_path, "MUSIC_PATH")
+    warn_if_not_mounted(os.path.dirname(SYNC_STATE_FILE), "SYNC_STATE_FILE folder")
+    if lb_token:
+        warn_if_not_mounted(os.path.dirname(mb_cache_file), "MB_CACHE_FILE folder")
+
     network = None if lb_token else connect_lastfm()
     if not lb_token and not network:
         logging.warning(
@@ -140,7 +147,7 @@ def main():
     max_radar_tracks = int(os.environ.get("MAX_RADAR_TRACKS", "") or 20)
     radar_days_back = int(os.environ.get("RADAR_DAYS_BACK", "") or 30)
 
-    total_steps = 6 if lb_token else 4
+    total_steps = 7 if lb_token else 5
     cycle = 0
     while True:
         try:
@@ -191,6 +198,9 @@ def main():
                 plex_track_set = build_plex_track_set(plex)
                 plex_mbid_set = get_plex_mbid_set()
                 check_lb_missing_tracks(plex_track_set, plex_mbid_set, lb_token, lb_username, music_path)
+
+            log_step(total_steps - 1, total_steps, "Plex library scan")
+            trigger_plex_scan(plex, music_path)
 
             log_step(total_steps, total_steps, "1-star cleanup")
             process_one_star_deletions(plex, lb_token, lb_username)
@@ -271,7 +281,8 @@ def check_lb_missing_tracks(plex_track_set: set, plex_mbid_set: set, lb_token: s
             logging.info(f"\U0001F4E5 [LB] '{pl['title']}': {len(missing)}/{len(tracks)} track(s) not in Plex, downloading...")
             ensure_local_files(missing, pl["title"], music_path)
         else:
-            logging.info(f"\U00002705 [LB] '{pl['title']}': all {len(tracks)} track(s) in Plex ({len(in_plex_by_mbid)} MBID + {len(tracks) - len(unresolved) + len(tracks_with_meta) - len(missing)} text)")
+            logging.info(f"\U00002705 [LB] '{pl['title']}': all {len(tracks)} track(s) in Plex "
+                         f"({len(tracks) - len(unresolved)} MBID + {len(unresolved)} text match)")
 
 
 def process_one_star_deletions(plex, lb_token: str = "", lb_username: str = "") -> None:

@@ -40,7 +40,7 @@ Plex-Track-Manager syncs your Plex listening habits to ListenBrainz, generates *
 | :--- | :--- | :--- | :--- |
 | `PLEX_URL` | Full URL for your Plex server (e.g. `http://localhost:32400`). | Yes | |
 | `PLEX_TOKEN` | Your Plex authentication token. | Yes | |
-| `MUSIC_PATH` | Absolute path where music files are stored/downloaded. | Yes | `/music` |
+| `MUSIC_PATH` | Where music is stored/downloaded, as seen *inside this container*: the right-hand side of your volume mount, not the host or NAS path. | Yes | `/music` |
 | `LASTFM_API_KEY` | Last.fm API key. Ignored when ListenBrainz is configured. | No | |
 | `LASTFM_API_SECRET` | Last.fm API secret. | No | |
 | `LASTFM_USERNAME` | Last.fm username. | No | |
@@ -60,6 +60,8 @@ Plex-Track-Manager syncs your Plex listening habits to ListenBrainz, generates *
 | `PLEX_PLAYLISTS_JSON` | Path to a `plex_playlists.json` seed file used as an additional playlist source. | No | `/app/src/plex_playlists.json` |
 | `UNMATCHED_TRACKS_JSON` | Path to a directory where per-playlist JSON files of unmatched tracks are saved. One file per playlist, named `<playlist>.json`. Only written when there are tracks with no MBID match. | No | |
 | `MB_CACHE_FILE` | Path to persist the MusicBrainz MBID lookup cache between runs. Speeds up sync after the first cycle. Must be on a persistent volume in Docker. | No | `/data/mb_cache.json` |
+| `PLEX_MUSIC_PATH` | The folder `MUSIC_PATH` corresponds to *as Plex sees it*, used to find the libraries to scan after downloads. Needed when Plex and this container mount the music under different paths (e.g. `/Volume3/Music` on the Plex host vs `/music` here). | No | same as `MUSIC_PATH` |
+| `PLEX_SCAN_LIBRARIES` | Comma-separated Plex music library names to scan in full after downloads, as an alternative to `PLEX_MUSIC_PATH`. | No | |
 | `QUARANTINE_PATH` | Where downloads that fail validation (wrong video) are moved. | No | `<MUSIC_PATH>/_quarantine` |
 | `DURATION_TOLERANCE` | Seconds a download may differ from the expected track length before it is quarantined. | No | `300` |
 
@@ -107,6 +109,7 @@ docker run -d \
   -e PLEX_URL="http://plex:32400" \
   -e PLEX_TOKEN="your_plex_token" \
   -e MUSIC_PATH="/music" \
+  -e PLEX_MUSIC_PATH="/path/to/your/music" \
   -e PREFER_FLAC="true" \
   -e LOG_LEVEL="INFO" \
   -e LISTENBRAINZ_TOKEN="your_lb_token" \
@@ -117,6 +120,8 @@ docker run -d \
   -v /path/to/data:/data \
   nyancod3r/plex-track-manager:latest
 ````
+
+`MUSIC_PATH` is the container-side path (`/music` here), and `PLEX_MUSIC_PATH` is where Plex sees the same folder (`/path/to/your/music` if Plex runs on the host). Getting `MUSIC_PATH` wrong makes the app download into the container itself, where Plex never sees the files and they are lost on recreate; the app warns about this at startup.
 
 ---
 
@@ -212,8 +217,9 @@ MBID lookups are cached in memory and optionally persisted to `MB_CACHE_FILE`. T
 
 ### Files not appearing in Plex
 
+- Check the start of the log for a `[CONFIG] ... is NOT on a mounted volume` warning. `MUSIC_PATH` must be the *container-side* path of your music volume (`/music` in the example above), not the host or NAS path
+- After each cycle with downloads the app asks Plex to scan the affected folders. Check the `[PLEX] Scan requested:` log line; if it warns that no library matched, it lists your Plex libraries' folders: set `PLEX_MUSIC_PATH` to the one that holds this music
 - Verify `MUSIC_PATH` matches your Plex library path
-- Trigger a manual library scan in Plex
 - Check file permissions (Plex user needs read access)
 - Verify Smart Playlist filter matches the folder path
 

@@ -166,8 +166,14 @@ _COMMON_WORDS = {
 
 
 def _significant_words(text: str) -> set:
-    """Lowercase word tokens after stripping junk, minus common filler words."""
-    words = set(re.findall(r"[a-z0-9]+", strip_words(text or "").lower()))
+    """
+    Lowercase word tokens after stripping junk, minus common filler words.
+    Hyphenated and apostrophe'd words are added joined as well, so "Na-no"
+    matches "NANO" and "D'Andrea" matches "DAndrea".
+    """
+    text = strip_words(text or "").lower()
+    words = set(re.findall(r"[a-z0-9]+", text))
+    words |= set(re.findall(r"[a-z0-9]+", re.sub(r"[-'\u2019]", "", text)))
     return words - _COMMON_WORDS
 
 
@@ -292,6 +298,7 @@ def ensure_local_files(tracks: list, playlist_name: str, music_path: str):
     logging.debug(f"\U0001F4C2 [{playlist_name}] Checking local files for {len(tracks)} tracks...")
 
     download_queue = []
+    queued_paths = set()
     safe_playlist = sanitizeFolderName(playlist_name)
     playlist_folder = os.path.join(music_path, safe_playlist)
     quarantine_dir = os.environ.get("QUARANTINE_PATH", "").strip() or os.path.join(music_path, "_quarantine")
@@ -325,6 +332,10 @@ def ensure_local_files(tracks: list, playlist_name: str, music_path: str):
             logging.debug(f"\U0001F504 [{playlist_name}] Found by metadata, renamed: '{safe_artist} - {safe_track}'")
             continue
 
+        if expected_filepath in queued_paths:
+            logging.debug(f"[{playlist_name}] Duplicate in playlist, queued once: '{safe_artist} - {safe_track}'")
+            continue
+        queued_paths.add(expected_filepath)
         logging.debug(f"\U00002B07\uFE0F  [{playlist_name}] Missing track, queued for download: '{safe_artist} - {safe_track}'")
         duration = track.get("duration")
         download_queue.append((album_folder, track_name, artist_name, album_name, expected_filepath, duration))
@@ -469,6 +480,66 @@ def build_plex_track_set(plex) -> set:
     except Exception as exc:
         logging.warning(f"[PLEX] Could not build track set: {exc}")
     return track_set
+
+
+def trigger_plex_scan(plex, music_path: str) -> None:
+    """
+    Ask Plex to scan the folders that received downloads this cycle, so new
+    files show up without waiting for Plex's own detection (which often misses
+    changes on Docker volumes and network shares).
+
+    Libraries are picked by matching their folder locations against the music
+    folder as Plex sees it: PLEX_MUSIC_PATH when set (Plex and this container
+    usually mount the music under different paths), else MUSIC_PATH. As a
+    last resort PLEX_SCAN_LIBRARIES names the libraries to scan in full.
+    """
+    playlists = {e["playlist"] for e in download_stats["downloaded_tracks"]}
+    if not playlists:
+        logging.info("[PLEX] No new files this cycle, no scan needed")
+        return
+    plex_root = (os.environ.get("PLEX_MUSIC_PATH") or music_path).rstrip("/")
+    folders = [os.path.join(plex_root, sanitizeFolderName(p)).rstrip("/") for p in playlists]
+    wanted = [n.strip() for n in (os.environ.get("PLEX_SCAN_LIBRARIES") or "").split(",") if n.strip()]
+
+    try:
+        sections = [s for s in plex.library.sections() if s.type == "artist"]
+        scanned = []
+        if wanted:
+            for section in sections:
+                if section.title in wanted:
+                    section.update()
+                    scanned.append(section.title)
+            for name in set(wanted) - set(scanned):
+                logging.warning(f"[PLEX] PLEX_SCAN_LIBRARIES names '{name}' but no music library has that name")
+        else:
+            for section in sections:
+                full_scan = False
+                partial = []
+                for location in section.locations:
+                    location = location.rstrip("/")
+                    for folder in folders:
+                        if folder == location or location.startswith(folder + "/"):
+                            full_scan = True                # library is the playlist folder, or inside it
+                        elif folder.startswith(location + "/"):
+                            partial.append(folder)          # library contains the playlist folder
+                if full_scan:
+                    section.update()
+                    scanned.append(section.title)
+                else:
+                    for folder in sorted(set(partial)):
+                        section.update(path=folder)
+                        scanned.append(f"{section.title} ({os.path.basename(folder)})")
+        if scanned:
+            logging.info(f"[PLEX] Scan requested: {', '.join(scanned)}")
+        else:
+            known = "; ".join(f"'{s.title}': {', '.join(s.locations)}" for s in sections) or "none"
+            logging.warning(
+                f"[PLEX] No music library has a folder under '{plex_root}', so Plex was not told about the new files. "
+                f"Plex music libraries are at: {known}. Set PLEX_MUSIC_PATH to the folder among these that holds "
+                f"the music in MUSIC_PATH ('{music_path}'), or PLEX_SCAN_LIBRARIES to library name(s) to scan in full."
+            )
+    except Exception as exc:
+        logging.warning(f"[PLEX] Could not trigger library scan: {exc}")
 
 
 def track_in_plex_library(plex, artist: str, title: str) -> bool:

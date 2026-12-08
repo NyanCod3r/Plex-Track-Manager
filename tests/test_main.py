@@ -98,6 +98,131 @@ class TestEnsureLocalFiles(unittest.TestCase):
         mock_dl.assert_called_once()
 
 
+class TestEnsureLocalFilesDedup(unittest.TestCase):
+
+    @patch("plex_utils.download_track")
+    @patch("plex_utils.find_and_rename_track_by_tag", return_value=False)
+    @patch("plex_utils.track_exists_in_directory", return_value=False)
+    @patch("plex_utils.createFolder")
+    def test_duplicate_playlist_entries_download_once(self, _folder, _exists, _rename, mock_dl):
+        from plex_utils import ensure_local_files
+
+        track = {"title": "Ilion", "artist": "SLIFT", "album": "Ilion"}
+        ensure_local_files([track, dict(track)], "Stoner.Blues.Rock", "/tmp/music")
+
+        mock_dl.assert_called_once()
+
+
+class TestTriggerPlexScan(unittest.TestCase):
+
+    def _plex(self, *sections):
+        plex = MagicMock()
+        plex.library.sections.return_value = list(sections)
+        return plex
+
+    def _section(self, title, *locations):
+        s = MagicMock(type="artist", locations=list(locations))
+        s.title = title
+        return s
+
+    def setUp(self):
+        import plex_utils
+
+        plex_utils.reset_stats()
+        plex_utils.track_download_success("Discover Weekly", "A", "T")
+
+    def test_partial_scan_when_library_contains_music_path(self):
+        from plex_utils import trigger_plex_scan
+
+        music = self._section("Music", "/Volume3/Archive/Music")
+        other = self._section("Audiobooks", "/Volume3/Books")
+        with patch.dict("os.environ", {}, clear=True):
+            trigger_plex_scan(self._plex(music, other), "/Volume3/Archive/Music")
+
+        music.update.assert_called_once_with(path="/Volume3/Archive/Music/Discover Weekly")
+        other.update.assert_not_called()
+
+    def test_full_scan_when_library_is_the_playlist_folder(self):
+        from plex_utils import trigger_plex_scan
+
+        dw = self._section("Discover", "/Volume3/Archive/Music/Discover Weekly")
+        rr = self._section("Radar", "/Volume3/Archive/Music/Release Radar")
+        with patch.dict("os.environ", {}, clear=True):
+            trigger_plex_scan(self._plex(dw, rr), "/Volume3/Archive/Music/")
+
+        dw.update.assert_called_once_with()
+        rr.update.assert_not_called()
+
+    def test_plex_music_path_maps_container_path_to_plex_path(self):
+        from plex_utils import trigger_plex_scan
+
+        music = self._section("Music", "/Volume3/Archive/Music")
+        with patch.dict("os.environ", {"PLEX_MUSIC_PATH": "/Volume3/Archive/Music/"}, clear=True):
+            trigger_plex_scan(self._plex(music), "/music")
+
+        music.update.assert_called_once_with(path="/Volume3/Archive/Music/Discover Weekly")
+
+    def test_no_match_warns_with_library_locations(self):
+        from plex_utils import trigger_plex_scan
+
+        music = self._section("Music", "/Volume3/Archive/Music")
+        with patch.dict("os.environ", {}, clear=True), self.assertLogs(level="WARNING") as logs:
+            trigger_plex_scan(self._plex(music), "/music")
+
+        music.update.assert_not_called()
+        self.assertIn("/Volume3/Archive/Music", logs.output[0])
+        self.assertIn("PLEX_MUSIC_PATH", logs.output[0])
+
+    def test_explicit_library_names(self):
+        from plex_utils import trigger_plex_scan
+
+        a = self._section("Music", "/plex/music")
+        b = self._section("Other", "/plex/other")
+        with patch.dict("os.environ", {"PLEX_SCAN_LIBRARIES": "Other"}, clear=True):
+            trigger_plex_scan(self._plex(a, b), "/music")
+
+        b.update.assert_called_once_with()
+        a.update.assert_not_called()
+
+    def test_no_downloads_no_scan(self):
+        import plex_utils
+
+        plex_utils.reset_stats()
+        plex = self._plex(self._section("Music", "/music"))
+        plex_utils.trigger_plex_scan(plex, "/music")
+        plex.library.sections.assert_not_called()
+
+
+class TestWarnIfNotMounted(unittest.TestCase):
+
+    MOUNTS = "overlay / overlay rw 0 0\n/dev/sda1 /music ext4 rw 0 0\n//nas/share /mnt/My\\040Music cifs rw 0 0\n"
+
+    def _run(self, path):
+        from unittest.mock import mock_open
+        from common_utils import warn_if_not_mounted
+
+        real_exists = os.path.exists
+        with patch("common_utils.os.path.exists", side_effect=lambda p: True if p == "/.dockerenv" else real_exists(p)), \
+             patch("builtins.open", mock_open(read_data=self.MOUNTS)):
+            return warn_if_not_mounted(path, "MUSIC_PATH")
+
+    def test_volume_paths_are_fine(self):
+        self.assertTrue(self._run("/music"))
+        self.assertTrue(self._run("/music/Discover Weekly"))
+        self.assertTrue(self._run("/mnt/My Music/sub"))
+
+    def test_container_local_path_warns(self):
+        with self.assertLogs(level="WARNING") as logs:
+            self.assertFalse(self._run("/Volume3/Archive/Music"))
+        self.assertIn("NOT on a mounted volume", logs.output[0])
+
+    def test_outside_docker_is_silent(self):
+        from common_utils import warn_if_not_mounted
+
+        with patch("common_utils.os.path.exists", return_value=False):
+            self.assertTrue(warn_if_not_mounted("/anything", "MUSIC_PATH"))
+
+
 class TestSanitizeFilename(unittest.TestCase):
 
     def test_removes_special_characters(self):
@@ -226,6 +351,9 @@ class TestDownloadValidation(unittest.TestCase):
         self.assertFalse(_metadata_mismatch(
             "FosterThePeople", "Foster The People - Pumped Up Kicks (Official Video)", "Foster The People", "Pumped Up Kicks"))
         self.assertFalse(_metadata_mismatch("", "", "Faces", "Statement"))
+        # hyphenated title in the request vs joined in the tag (and vice versa)
+        self.assertFalse(_metadata_mismatch(
+            "Sabrina Musiani", '"NANO NANO" Bruno D\'Andrea', "Bruno D'Andrea", "Na-no Na-no"))
 
     @patch("plex_utils._read_embedded_artist_title", return_value=("Newzroom Afrika", "Sibiya faces questions about bank transactions"))
     def test_download_invalid_on_metadata_mismatch(self, _mock_read):
@@ -398,7 +526,7 @@ class TestListenBrainzReplacements(unittest.TestCase):
     @patch("listenbrainz_utils.save_sync_state")
     @patch("listenbrainz_utils.load_sync_state", return_value={"recommendation_history": {}})
     @patch("listenbrainz_utils.get_lb_playlist_tracks")
-    @patch("listenbrainz_utils._session.get")
+    @patch("listenbrainz_utils._lb_request")
     def test_discover_uses_newest_weekly_exploration(self, mock_get, mock_tracks, _load, _save):
         from listenbrainz_utils import generate_lb_discover_weekly
 
@@ -423,7 +551,7 @@ class TestListenBrainzReplacements(unittest.TestCase):
     @patch("listenbrainz_utils.save_sync_state")
     @patch("listenbrainz_utils.load_sync_state")
     @patch("listenbrainz_utils._release_tracks")
-    @patch("listenbrainz_utils._session.get")
+    @patch("listenbrainz_utils._lb_request")
     def test_release_radar_skips_cooled_down_releases_before_counting(self, mock_get, mock_release_tracks, mock_load, _save):
         import time
         from listenbrainz_utils import generate_lb_release_radar
