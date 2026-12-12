@@ -11,6 +11,7 @@ Handles:
 
 import json
 import logging
+import re
 import os
 import time
 from datetime import datetime
@@ -37,10 +38,17 @@ MB_API_BASE = "https://musicbrainz.org/ws/2"
 MB_USER_AGENT = "plex-track-manager/1.0 (plex-track-manager)"
 MAX_TRACKS_PER_ADD = 100
 MB_RATE_LIMIT = 1.0
+MB_MAX_ATTEMPTS = 6          # tries per search when MusicBrainz answers 503/429 or the network fails
+MB_MAX_RETRY_WAIT = 10       # seconds; Retry-After is honoured up to this
+MB_TRIP_AFTER = 5            # consecutive failed searches before lookups are paused
+MB_COOL_OFF = 300            # seconds lookups stay paused once tripped
 LISTENS_PER_REQUEST = 100
 
-_mb_cache: dict = {}
+_mb_cache: dict = {}         # (artist, title) -> mbid, or "" when MusicBrainz has no such recording
 _mb_last_request: float = 0.0
+_mb_consecutive_failures = 0
+_mb_down_until: float = 0.0
+mb_stats = {"unreachable": 0}   # lookups skipped this cycle because MusicBrainz could not be reached
 
 
 def _make_session() -> requests.Session:
@@ -71,7 +79,10 @@ def _load_mb_cache(path: str) -> None:
     try:
         with open(path, encoding="utf-8") as fh:
             raw = json.load(fh)
-        _mb_cache = {tuple(k.split("\x1f", 1)): v for k, v in raw.items()}
+        # Only hits are trusted across restarts: an empty value may be a real
+        # "no such recording" or a lookup that failed in an older version, so
+        # misses are looked up again once per process.
+        _mb_cache = {tuple(k.split("\x1f", 1)): v for k, v in raw.items() if v}
         logging.debug(f"[LB] Loaded {len(_mb_cache)} MB cache entries from {path}")
     except Exception as exc:
         logging.warning(f"[LB] Could not load MB cache from '{path}': {exc}")
@@ -82,7 +93,7 @@ def _save_mb_cache(path: str) -> None:
     if not path:
         return
     try:
-        serializable = {f"{k[0]}\x1f{k[1]}": v for k, v in _mb_cache.items()}
+        serializable = {f"{k[0]}\x1f{k[1]}": v for k, v in _mb_cache.items() if v}
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(serializable, fh)
     except Exception as exc:
@@ -130,50 +141,168 @@ def _normalize(text: str) -> str:
     return " ".join(t.split())
 
 
-def _mb_search(query: str) -> str:
-    """Execute a single MusicBrainz recording search and return the first MBID or empty string."""
-    global _mb_last_request
-    elapsed = time.time() - _mb_last_request
-    if elapsed < MB_RATE_LIMIT:
-        time.sleep(MB_RATE_LIMIT - elapsed)
-    try:
-        resp = _session.get(
-            f"{MB_API_BASE}/recording/",
-            params={"query": query, "fmt": "json", "limit": 5},
-            headers={"User-Agent": MB_USER_AGENT},
-            timeout=15,
-        )
-        _mb_last_request = time.time()
-        if resp.status_code == 200:
-            results = resp.json().get("recordings", [])
-            if results:
-                return results[0].get("id", "")
-    except Exception:
-        _mb_last_request = time.time()
-    return ""
+def _bare(text: str) -> str:
+    """Normalized text without bracketed qualifiers: 'Snowblind (2009 Remaster)' -> 'snowblind'."""
+    return _normalize(re.sub(r"\s*[\(\[][^\)\]]*[\)\]]", "", text or ""))
 
 
-def _lookup_mbid(artist: str, title: str) -> str:
+def _credit_names(rec: dict) -> list:
+    """Every way the artist credit of a recording can be read: each credited artist and the whole credit."""
+    credit = rec.get("artist-credit") or []
+    names = []
+    for c in credit:
+        if isinstance(c, dict):
+            names.append(c.get("name") or "")
+            names.append((c.get("artist") or {}).get("name") or "")
+    names.append("".join((c.get("name") or "") + (c.get("joinphrase") or "") for c in credit if isinstance(c, dict)))
+    return [n for n in names if n]
+
+
+def _is_this_song(rec: dict, artist: str, title: str) -> bool:
+    """True when the recording's title and artist credit are the ones asked for (ignoring case,
+    punctuation and bracketed qualifiers), so a cover or a different song never passes."""
+    if _bare(rec.get("title") or "") != _bare(title):
+        return False
+    want = _normalize(artist)
+    return any(_normalize(n) == want for n in _credit_names(rec))
+
+
+def _pick_recording(recs: list, artist: str, title: str, exact_only: bool) -> str:
+    """The MBID of the first recording that is really this song; with exact_only False
+    the first hit is accepted when none matches exactly (a strict artist-filtered query)."""
+    for rec in recs:
+        if _is_this_song(rec, artist, title):
+            return rec.get("id", "")
+    if exact_only or not recs:
+        return ""
+    return recs[0].get("id", "")
+
+
+def _mb_search(query: str) -> Optional[list]:
+    """
+    Execute one MusicBrainz recording search.
+    Returns the recordings (possibly []), or None when MusicBrainz could not be
+    reached (503 "busy", 429, 5xx, network error) after MB_MAX_ATTEMPTS tries.
+    A None must never be cached as a miss.
+    """
+    global _mb_last_request, _mb_consecutive_failures, _mb_down_until
+    now = time.time()
+    if now < _mb_down_until:
+        return None
+    for attempt in range(MB_MAX_ATTEMPTS):
+        elapsed = time.time() - _mb_last_request
+        if elapsed < MB_RATE_LIMIT:
+            time.sleep(MB_RATE_LIMIT - elapsed)
+        wait = min(2 * (attempt + 1), MB_MAX_RETRY_WAIT)
+        try:
+            resp = _session.get(
+                f"{MB_API_BASE}/recording/",
+                params={"query": query, "fmt": "json", "limit": 5},
+                headers={"User-Agent": MB_USER_AGENT},
+                timeout=15,
+            )
+            _mb_last_request = time.time()
+            if resp.status_code == 200:
+                _mb_consecutive_failures = 0
+                return resp.json().get("recordings", []) or []
+            if resp.status_code in (429, 503) or resp.status_code >= 500:
+                # MusicBrainz says how long to wait; its servers shed load with 503s.
+                try:
+                    wait = min(max(int(resp.headers.get("Retry-After", 1)), 1), MB_MAX_RETRY_WAIT) + attempt
+                except ValueError:
+                    pass
+                reason = f"HTTP {resp.status_code}"
+            else:
+                # 400 etc.: the query itself is rejected, retrying will not help.
+                logging.debug(f"[MB] Search rejected ({resp.status_code}) for {query!r}")
+                _mb_consecutive_failures = 0
+                return []
+        except requests.RequestException as exc:
+            _mb_last_request = time.time()
+            reason = str(exc)
+        logging.debug(f"[MB] {reason}, attempt {attempt + 1}/{MB_MAX_ATTEMPTS} for {query!r}, waiting {wait}s")
+        time.sleep(wait)
+    _mb_consecutive_failures += 1
+    if _mb_consecutive_failures >= MB_TRIP_AFTER:
+        _mb_down_until = time.time() + MB_COOL_OFF
+        _mb_consecutive_failures = 0
+        logging.warning(f"[MB] MusicBrainz unreachable ({reason}) {MB_TRIP_AFTER} times in a row: "
+                        f"pausing lookups for {MB_COOL_OFF // 60} min, affected tracks are retried next cycle")
+    return None
+
+
+def _lookup_mbid(artist: str, title: str) -> Optional[str]:
     """
     Look up a MusicBrainz recording MBID for the given artist and title.
-    Tries a strict quoted search first, then a looser fallback.
+    Tries a strict artist-filtered search first, preferring the hit whose title
+    is exactly this song; then a looser full-text fallback whose hits are only
+    accepted when both title and artist credit match, so a cover or a different
+    song by a similar name is never returned.
     Rate-limited to 1 request/second. Results cached in memory.
+    Returns the MBID, "" when MusicBrainz has no such recording (cached), or
+    None when MusicBrainz could not be reached (not cached, counted in
+    mb_stats["unreachable"], so the next cycle tries again).
     """
     cache_key = (_normalize(artist), _normalize(title))
     if cache_key in _mb_cache:
         return _mb_cache[cache_key]
 
-    mbid = _mb_search(f'recording:"{title}" AND artist:"{artist}"')
+    recs = _mb_search(f'recording:"{title}" AND artist:"{artist}"')
+    if recs is None:
+        mb_stats["unreachable"] += 1
+        return None
+    mbid = _pick_recording(recs, artist, title, exact_only=False)
     if not mbid:
-        mbid = _mb_search(f'{title} {artist}')
+        loose = _mb_search(f'{title} {artist}')
+        if loose is None:
+            mb_stats["unreachable"] += 1
+            return None
+        mbid = _pick_recording(loose, artist, title, exact_only=True)
+        if loose and not mbid:
+            logging.debug(f"[MB] Loose search for '{artist} - {title}' only found other songs, treating as no match")
 
     _mb_cache[cache_key] = mbid
     return mbid
 
 
-def _to_jspf_track(track: dict) -> dict:
+def _words(artist: str, title: str) -> set:
+    return set(_normalize(f"{artist} {title}").split())
+
+
+def _protected_by_unidentified(lb_track: dict, unidentified: list) -> Optional[dict]:
+    """
+    The unidentified Plex track that is probably this ListenBrainz entry, if any.
+    A file Plex knows as 'HRco045 - Joey Risdon - The Show Never Ends' (a YouTube
+    uploader as artist) cannot be matched to an id, but its words contain the
+    ListenBrainz entry 'Joey Risdon - The Show Never Ends', which must not be
+    removed on its account.
+    """
+    want = _words(lb_track.get("creator", ""), lb_track.get("title", ""))
+    if not want:
+        return None
+    for t in unidentified:
+        if want <= _words(t.get("artist", ""), t.get("title", "")):
+            return t
+    return None
+
+
+def _track_mbid(track: dict) -> Optional[str]:
+    """The recording id of a source track: its file tag when known, else a MusicBrainz name lookup."""
+    return track.get("mbid") or _lookup_mbid(track.get("artist", ""), track.get("title", ""))
+
+
+def reset_mb_stats() -> None:
+    mb_stats["unreachable"] = 0
+
+
+def _unreachable_note(count: int) -> str:
+    return f", {count} skipped (MusicBrainz unreachable, retried next cycle)" if count else ""
+
+
+def _to_jspf_track(track: dict, mbid: Optional[str] = None) -> dict:
     """Convert a {title, artist} track dict to JSPF format with MBID. Returns {} if no MBID found."""
-    mbid = _lookup_mbid(track.get("artist", ""), track.get("title", ""))
+    if mbid is None:
+        mbid = _lookup_mbid(track.get("artist", ""), track.get("title", ""))
     if not mbid:
         return {}
     return {
@@ -224,8 +353,9 @@ def find_lb_playlist_mbid(lb_username: str, lb_token: str, title: str) -> Option
 def get_lb_playlist_tracks(playlist_mbid: str, lb_token: str, fetch_metadata: bool = False) -> List[Dict]:
     """
     Fetch all tracks from a ListenBrainz playlist.
-    Returns a list of {title, creator, album, index, mbid, duration} dicts
-    (duration in seconds, or None when unknown).
+    Returns a list of {title, creator, album, index, mbid, artist_mbid,
+    release_mbid, duration} dicts (duration in seconds, or None when unknown;
+    the artist/release ids are empty when LB does not supply them).
     Set fetch_metadata=True to have LB populate title/creator/album from MusicBrainz.
     Without it, title and creator may be empty for MBID-only track entries.
     """
@@ -242,12 +372,20 @@ def get_lb_playlist_tracks(playlist_mbid: str, lb_token: str, fetch_metadata: bo
         mbid = identifiers[0].split("/")[-1] if identifiers else ""
         duration_ms = t.get("duration")
         duration = duration_ms / 1000.0 if isinstance(duration_ms, (int, float)) and duration_ms else None
+        # LB's JSPF track extension carries the MusicBrainz artist and release ids too.
+        ext = (t.get("extension") or {}).get("https://musicbrainz.org/doc/jspf#track") or {}
+        artist_ids = ext.get("artist_identifiers") or []
+        if isinstance(artist_ids, str):
+            artist_ids = [artist_ids]
+        release_id = ext.get("release_identifier") or ""
         result.append({
             "title": t.get("title", ""),
             "creator": t.get("creator", ""),
             "album": t.get("album", ""),
             "index": idx,
             "mbid": mbid,
+            "artist_mbid": str(artist_ids[0]).rstrip("/").split("/")[-1] if artist_ids else "",
+            "release_mbid": str(release_id).rstrip("/").split("/")[-1] if release_id else "",
             "duration": duration,
         })
     return result
@@ -297,14 +435,16 @@ def add_tracks_to_lb_playlist(playlist_mbid: str, lb_token: str, tracks: list, u
     jspf_tracks = []
     skipped = 0
     for t in tracks:
-        jspf = _to_jspf_track(t)
-        if jspf:
-            jspf_tracks.append(jspf)
-        else:
-            skipped += 1
-            if unmatched_out is not None:
-                unmatched_out.append({"artist": t.get("artist", ""), "title": t.get("title", "")})
-            logging.debug(f"[LB] No MBID found for '{t.get('artist')} - {t.get('title')}', skipping.")
+        mbid = _track_mbid(t)
+        if mbid:
+            jspf_tracks.append(_to_jspf_track(t, mbid))
+            continue
+        skipped += 1
+        if mbid is None:
+            continue  # MusicBrainz unreachable: not a miss, do not report it as unmatched
+        if unmatched_out is not None:
+            unmatched_out.append({"artist": t.get("artist", ""), "title": t.get("title", "")})
+        logging.debug(f"[LB] No MBID found for '{t.get('artist')} - {t.get('title')}', skipping.")
 
     if not jspf_tracks:
         return 0, skipped
@@ -354,7 +494,9 @@ def _merge_playlists(json_playlists: list, plex_playlists: list) -> list:
             for item in pl.get("items", []):
                 key = (_normalize(item.get("artist", "")), _normalize(item.get("title", "")))
                 if key not in merged[name]:
-                    merged[name][key] = item
+                    merged[name][key] = dict(item)
+                elif item.get("mbid") and not merged[name][key].get("mbid"):
+                    merged[name][key]["mbid"] = item["mbid"]  # the Plex file's tag beats a bare JSON entry
     return [{"title": name, "items": list(tracks.values())} for name, tracks in merged.items()]
 
 
@@ -369,48 +511,105 @@ def _load_json_playlists(json_path: str) -> list:
         return []
 
 
-def _load_plex_playlists(plex) -> list:
+def _local_path(plex_file: str, music_path: str, plex_music_path: str) -> str:
+    """Map a file path as Plex reports it to where this process can read it."""
+    if not plex_file:
+        return ""
+    plex_root = (plex_music_path or "").rstrip("/")
+    local_root = (music_path or "").rstrip("/")
+    if plex_root and local_root and plex_root != local_root and plex_file.startswith(plex_root + "/"):
+        return local_root + plex_file[len(plex_root):]
+    return plex_file
+
+
+def _plex_track_file(track) -> str:
+    try:
+        return track.media[0].parts[0].file or ""
+    except Exception:
+        return ""
+
+
+def _load_plex_playlists(plex, music_path: str = "", plex_music_path: str = "") -> list:
+    """
+    Every Plex playlist as {title, items: [{title, artist, mbid}]}. The mbid is
+    the recording id in the file's musicbrainz_trackid tag (written by the app
+    on download and by sanitize_tracks.py), read when the file is reachable
+    from here; "" otherwise, in which case a MusicBrainz name lookup is used.
+    """
     playlists = []
+    from plex_utils import _read_file_mbid
+    tagged = untagged = unreachable = 0
+    sample_plex_file = ""
     try:
         for pl in plex.playlists():
             try:
                 items = pl.items()
             except Exception:
                 continue
-            tracks = [
-                {"title": t.title, "artist": getattr(t, "grandparentTitle", None) or "Unknown Artist"}
-                for t in items
-                if getattr(t, "type", None) == "track"
-            ]
+            tracks = []
+            for t in items:
+                if getattr(t, "type", None) != "track":
+                    continue
+                mbid = ""
+                if music_path:
+                    plex_file = _plex_track_file(t)
+                    path = _local_path(plex_file, music_path, plex_music_path)
+                    if path and os.path.isfile(path):
+                        mbid = _read_file_mbid(path)
+                    else:
+                        unreachable += 1
+                        sample_plex_file = sample_plex_file or plex_file
+                tagged += bool(mbid)
+                untagged += not mbid
+                tracks.append({"title": t.title, "artist": getattr(t, "grandparentTitle", None) or "Unknown Artist",
+                               "mbid": mbid})
             if tracks:
                 playlists.append({"title": pl.title, "items": tracks})
     except Exception as exc:
         logging.warning(f"[LB] Could not load playlists from Plex: {exc}")
+    if music_path and (tagged or untagged):
+        logging.info(f"[LB] Plex playlist tracks: {tagged} with a MusicBrainz id in their file tags, "
+                     f"{untagged} resolved by name lookup")
+        if unreachable and not tagged:
+            logging.warning(f"[LB] None of the {unreachable} Plex files exist under MUSIC_PATH '{music_path}' "
+                            f"(Plex reports them as e.g. '{sample_plex_file}'). Set PLEX_MUSIC_PATH to the music "
+                            "folder as Plex sees it, or run where the files are, so their ids can be read.")
     return playlists
 
 
 _LB_SYNC_EXCLUDED = {"Discover Weekly", "Release Radar"}
 
 
-def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: str, mb_cache_file: str = "", unmatched_file: str = "") -> dict:
+def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: str, mb_cache_file: str = "",
+                         unmatched_file: str = "", remove_extra: bool = False, dry_run: bool = False,
+                         music_path: str = "", plex_music_path: str = "", only: Optional[Set[str]] = None) -> dict:
     """
     Sync Plex playlists (from JSON + live Plex) to ListenBrainz.
     Creates missing playlists and adds missing tracks to existing ones.
     Compares by MusicBrainz recording MBID to avoid duplicates regardless of
     how the artist name is stored in LB (e.g. Spotify imports use canonical MB names).
+    The id comes from the file's own tag when music_path lets this process
+    read the files (plex_music_path maps Plex's paths to local ones), else
+    from a MusicBrainz name lookup.
+    remove_extra=True also removes ListenBrainz tracks that are not in the Plex
+    playlist, making Plex the source of truth (the app's cycle never does this;
+    tools/scripts/sync_playlists_to_lb.py does). dry_run only reports.
+    only: restrict to these playlist titles.
     Playlists in _LB_SYNC_EXCLUDED are never synced.
     Returns a summary dict with created/updated/skipped/errors counts.
     """
     _load_mb_cache(mb_cache_file)
+    reset_mb_stats()
 
     json_playlists = _load_json_playlists(plex_json_path)
-    plex_playlists = _load_plex_playlists(plex)
+    plex_playlists = _load_plex_playlists(plex, music_path, plex_music_path)
     merged = _merge_playlists(json_playlists, plex_playlists)
-    merged = [pl for pl in merged if pl["title"] not in _LB_SYNC_EXCLUDED]
+    merged = [pl for pl in merged if pl["title"] not in _LB_SYNC_EXCLUDED and (not only or pl["title"] in only)]
+    tag = "[LB][DRY-RUN]" if dry_run else "[LB]"
 
     if not merged:
         logging.info("[LB] No playlists to sync.")
-        return {"created": 0, "updated": 0, "skipped": 0, "errors": 0}
+        return {"created": 0, "updated": 0, "skipped": 0, "errors": 0, "added": 0, "removed": 0, "unreachable": 0}
 
     try:
         existing_list = get_lb_playlists(lb_username, lb_token)
@@ -422,9 +621,9 @@ def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: 
                             "Only the last one is kept in sync; delete the others on listenbrainz.org")
     except Exception as exc:
         logging.error(f"[LB] Could not fetch existing LB playlists: {exc}")
-        return {"created": 0, "updated": 0, "skipped": 0, "errors": 1}
+        return {"created": 0, "updated": 0, "skipped": 0, "errors": 1, "added": 0, "removed": 0, "unreachable": 0}
 
-    created = updated = skipped = errors = 0
+    created = updated = skipped = errors = added_total = removed_total = unidentified_total = 0
 
     for pl in merged:
         name = pl["title"]
@@ -433,31 +632,80 @@ def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: 
             if name in existing:
                 mbid = existing[name]
                 time.sleep(0.5)  # avoid 429 on rapid sequential playlist fetches
-                lb_tracks = get_lb_playlist_tracks(mbid, lb_token)
+                # Names are needed to recognise LB entries whose id differs from ours.
+                lb_tracks = get_lb_playlist_tracks(mbid, lb_token, fetch_metadata=remove_extra)
                 lb_mbid_set = {t["mbid"] for t in lb_tracks if t["mbid"]}
-                lb_name_set = {
-                    (_normalize(t["creator"]), _normalize(t["title"]))
-                    for t in lb_tracks
-                }
-                missing = []
+                lb_name_set = {(_normalize(t["creator"]), _normalize(t["title"])) for t in lb_tracks}
+
+                missing, want_mbids, want_names_without_id, unidentified = [], set(), set(), []
                 for t in tracks:
-                    track_mbid = _lookup_mbid(t.get("artist", ""), t.get("title", ""))
-                    if track_mbid and track_mbid in lb_mbid_set:
-                        continue
-                    if not track_mbid and (_normalize(t.get("artist", "")), _normalize(t.get("title", ""))) in lb_name_set:
-                        continue
+                    track_mbid = _track_mbid(t)
+                    name_key = (_normalize(t.get("artist", "")), _normalize(t.get("title", "")))
+                    if track_mbid:
+                        want_mbids.add(track_mbid)
+                        if track_mbid in lb_mbid_set:
+                            continue
+                    else:
+                        unidentified.append(t)
+                        want_names_without_id.add(name_key)
+                        if name_key in lb_name_set:
+                            continue
                     missing.append(t)
                 _save_mb_cache(mb_cache_file)
+                unidentified_total += len(unidentified)
+
+                extra = []
+                if remove_extra:
+                    for t in lb_tracks:
+                        if t["mbid"] in want_mbids:
+                            continue
+                        if (_normalize(t["creator"]), _normalize(t["title"])) in want_names_without_id:
+                            continue
+                        keeper = _protected_by_unidentified(t, unidentified)
+                        if keeper:
+                            logging.info(f"{tag} '{name}': keeping '{t['creator']} - {t['title']}', it is probably the "
+                                         f"unidentified Plex track '{keeper.get('artist')} - {keeper.get('title')}'")
+                            continue
+                        extra.append(t)
+                    for t in extra:
+                        logging.info(f"{tag} '{name}': removing '{t['creator']} - {t['title']}' "
+                                     f"(not in Plex, {t['mbid'] or 'no id'})")
+                    if not dry_run:
+                        # Highest index first, so the earlier indexes stay valid after each delete.
+                        for t in sorted(extra, key=lambda t: t["index"], reverse=True):
+                            remove_track_from_lb_playlist(mbid, lb_token, t["index"])
+                            time.sleep(0.3)
+
+                added = skipped_tracks = 0
                 if missing:
-                    pl_unmatched = []
-                    matched, skipped_tracks = add_tracks_to_lb_playlist(mbid, lb_token, missing, unmatched_out=pl_unmatched)
-                    _save_unmatched(unmatched_file, name, pl_unmatched)
-                    logging.info(f"[LB] Updated '{name}': {matched} added, {skipped_tracks} skipped (no MBID)")
+                    if dry_run:
+                        for t in missing:
+                            if _track_mbid(t):  # cached by now, no new request
+                                logging.info(f"{tag} '{name}': adding '{t.get('artist')} - {t.get('title')}' "
+                                             f"({t.get('mbid') or 'id by name lookup'})")
+                                added += 1
+                            else:
+                                logging.info(f"{tag} '{name}': cannot add '{t.get('artist')} - {t.get('title')}' "
+                                             "(no MusicBrainz id, sanitize the file first)")
+                    else:
+                        pl_unmatched = []
+                        added, skipped_tracks = add_tracks_to_lb_playlist(mbid, lb_token, missing, unmatched_out=pl_unmatched)
+                        _save_unmatched(unmatched_file, name, pl_unmatched)
+                if missing or extra:
+                    logging.info(f"{tag} Updated '{name}': {added} added, {len(extra)} removed"
+                                 + (f", {skipped_tracks} skipped (no MBID)" if skipped_tracks else ""))
                     updated += 1
+                    added_total += added
+                    removed_total += len(extra)
                 else:
-                    logging.debug(f"[LB] Skipped '{name}': all tracks already present")
+                    logging.debug(f"[LB] Skipped '{name}': already in sync")
                     skipped += 1
             else:
+                if dry_run:
+                    logging.info(f"{tag} Would create '{name}' with {len(tracks)} track(s)")
+                    created += 1
+                    added_total += len(tracks)
+                    continue
                 mbid = create_lb_playlist(lb_token, name)
                 if not mbid:
                     logging.error(f"[LB] Failed to create playlist '{name}'")
@@ -469,12 +717,21 @@ def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: 
                 _save_mb_cache(mb_cache_file)
                 logging.info(f"[LB] Created '{name}': {matched} added, {skipped_tracks} skipped (no MBID)")
                 created += 1
+                added_total += matched
         except Exception as exc:
             logging.error(f"[LB] Error processing playlist '{name}': {exc}")
             errors += 1
 
-    logging.info(f"[LB] Sync done - created: {created}, updated: {updated}, skipped: {skipped}, errors: {errors}")
-    return {"created": created, "updated": updated, "skipped": skipped, "errors": errors}
+    logging.info(f"{tag} Sync done - created: {created}, updated: {updated}, unchanged: {skipped}, errors: {errors}, "
+                 f"tracks added: {added_total}, removed: {removed_total}"
+                 + _unreachable_note(mb_stats["unreachable"]))
+    if unidentified_total:
+        logging.warning(f"[LB] {unidentified_total} Plex track(s) in existing playlists have no MusicBrainz id and no exact "
+                        "name match (often a YouTube uploader stored as the artist): they were not added, and ListenBrainz "
+                        "entries that look like them were kept. Run tools/scripts/sanitize_tracks.py on those files.")
+    return {"created": created, "updated": updated, "skipped": skipped, "errors": errors,
+            "added": added_total, "removed": removed_total, "unidentified": unidentified_total,
+            "unreachable": mb_stats["unreachable"]}
 
 
 def _lb_request(method: str, path: str, lb_token: str, timeout: int = 30, **kwargs) -> requests.Response:
@@ -584,11 +841,13 @@ def _sync_loved(music_sections: list, lb_token: str, state: dict, mb_cache_file:
         logging.info(f"[LB] {uncached} need a MusicBrainz lookup at 1 req/s: up to ~{uncached * 2 // 60 + 1} min, "
                      "progress is logged every 30s and cached, so a restart resumes where it left off")
 
-    loved = no_mbid = rejected = 0
+    loved = no_mbid = rejected = unreachable = 0
     last_report = last_save = time.time()
     for i, (artist, title, track_hash) in enumerate(pending, 1):
         mbid = _lookup_mbid(artist, title)
-        if not mbid:
+        if mbid is None:
+            unreachable += 1
+        elif not mbid:
             no_mbid += 1
         else:
             resp = _lb_post("/1/feedback/recording-feedback", lb_token, {"recording_mbid": mbid, "score": 1})
@@ -609,6 +868,7 @@ def _sync_loved(music_sections: list, lb_token: str, state: dict, mb_cache_file:
             last_save = now
     logging.info(f"[LB] Loved {loved} new tracks"
                  + (f", {no_mbid} skipped (no MusicBrainz match)" if no_mbid else "")
+                 + _unreachable_note(unreachable)
                  + (f", {rejected} rejected by ListenBrainz" if rejected else ""))
 
 
@@ -658,7 +918,9 @@ def generate_lb_discover_weekly(lb_username: str, lb_token: str, max_tracks: int
         newest = max(weekly, key=lambda p: p.get("date", ""))
         playlist_mbid = newest["identifier"].split("/")[-1]
         tracks = [
-            {"title": t["title"], "artist": t["creator"], "album": t["album"], "duration": t["duration"]}
+            {"title": t["title"], "artist": t["creator"], "album": t["album"], "duration": t["duration"],
+             "mbid": t.get("mbid", ""), "artist_mbid": t.get("artist_mbid", ""),
+             "release_mbid": t.get("release_mbid", "")}
             for t in get_lb_playlist_tracks(playlist_mbid, lb_token, fetch_metadata=True)
             if t["title"] and t["creator"]
         ]
@@ -674,11 +936,14 @@ def generate_lb_discover_weekly(lb_username: str, lb_token: str, max_tracks: int
 
 def _release_tracks(release: dict) -> list:
     """Fetch the track list of a ListenBrainz fresh release from MusicBrainz."""
-    data = musicbrainzngs.get_release_by_id(release["release_mbid"], includes=["recordings", "artist-credits"])
+    data = musicbrainzngs.get_release_by_id(release["release_mbid"],
+                                            includes=["recordings", "artist-credits", "release-groups"])
     info = data.get("release", {})
     # First credited artist only: a full credit can be too long for a folder name.
     credits = [c for c in info.get("artist-credit", []) if isinstance(c, dict)]
     artist = credits[0]["artist"]["name"] if credits else release["artist_credit_name"]
+    artist_mbid = credits[0]["artist"].get("id", "") if credits else ""
+    release_group_mbid = (info.get("release-group") or {}).get("id", "") or release.get("release_group_mbid", "")
     tracks = []
     for medium in info.get("medium-list", []):
         for entry in medium.get("track-list", []):
@@ -690,6 +955,10 @@ def _release_tracks(release: dict) -> list:
                     "artist": artist,
                     "album": release.get("release_name", ""),
                     "duration": int(length) / 1000.0 if length else None,
+                    "mbid": recording.get("id", ""),
+                    "artist_mbid": artist_mbid,
+                    "release_mbid": release.get("release_mbid", ""),
+                    "release_group_mbid": release_group_mbid,
                 })
     return tracks
 

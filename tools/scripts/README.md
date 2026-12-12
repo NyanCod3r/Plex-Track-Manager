@@ -1,0 +1,163 @@
+# Maintenance scripts
+
+One-off tools for the music library that Plex-Track-Manager manages. None of them run inside the container; you run them by hand, on the machine that has the music folder mounted.
+
+All scripts that touch files default to a **dry run** that only prints what would happen. Add `--apply` to make changes. Every file-touching script takes `--root`, which defaults to the `MUSIC_PATH` environment variable.
+
+## Setup
+
+Use the app's own dependencies:
+
+```bash
+cd Plex-Track-Manager
+python3 -m venv venv && . venv/bin/activate
+pip install -r requirements.txt
+export MUSIC_PATH=/path/to/music
+```
+
+Scripts that talk to Plex or ListenBrainz read the same environment variables as the app: `PLEX_URL`, `PLEX_TOKEN`, `LISTENBRAINZ_TOKEN`, `LISTENBRAINZ_USERNAME`.
+
+## Which script do I need?
+
+| Problem | Script |
+| :--- | :--- |
+| Filenames or tags still contain `VEVO`, `Official Video`, `RHINO`, a YouTube URL | `sanitize_tracks.py` |
+| Files added from other sources have no MusicBrainz id, so the app matches them by name only | `sanitize_tracks.py` |
+| Files named `1-07 Artist - Title` or `08-artist_slug-title` | `fix_track_numbers.py` |
+| Resilio / Syncthing left `*.sync-conflict-*` or `*_ter_conflict__*` copies | `fix_sync_conflicts.py` |
+| Same artist or album exists as two folders (`AC_DC` and `ACDC`) | `merge_duplicate_folders.py` |
+| Same track exists twice under different names | `dedupe_music.py` |
+| A playlist folder contains a copy of itself (`Genre/Genre/...`) | `find_nested_genre_dupes.py` |
+| Empty folders left behind after moving files | `remove_empty_folders.py` |
+| Rate a whole Plex playlist at once (for example 1 star to purge it) | `plex_rate_playlist.py` |
+| Make ListenBrainz playlists match Plex playlists (add and remove), without running the loop | `sync_playlists_to_lb.py` |
+| Save Plex playlists to the JSON file the app can read | `export_plex_playlists.py` |
+
+Typical cleanup order after a messy import: `fix_sync_conflicts.py`, `fix_track_numbers.py`, `sanitize_tracks.py`, `merge_duplicate_folders.py`, `dedupe_music.py`, `remove_empty_folders.py`.
+
+## Library repair
+
+### sanitize_tracks.py
+
+Re-names and re-tags files that carry yt-dlp junk. A file is only touched when a trigger word (`vevo`, `rhino`, `official video`, a YouTube URL in the tags, ...) is found in its name or tags. The clean artist, title and album come from MusicBrainz, the database ListenBrainz uses. Files whose original name shares no words with the MusicBrainz match are flagged as possibly wrong audio and skipped. So are files whose old title or filename says the audio is a concert recording (`Live at`, a date, `(Turin, Italy - February 10, 2018)`, `@ Wacken 2019`): they are never given the studio recording's id; delete them or rate them 1 star in Plex.
+
+`--root` can be the music folder (`<root>/<playlist>/<artist>/<album>`) or a single playlist folder (`<root>/<artist>/<album>`); the script tells the two apart by checking whether the top folder is the track's artist. A track that already sits in an album folder, or has an album tag, keeps that album without asking. When it has none, MusicBrainz is consulted: official studio releases only, with live, compilation and other secondary-type releases offered only when nothing else exists. Your answer is remembered for the rest of the run.
+
+When MusicBrainz knows the recording, its recording, artist and release-group ids are written into the tags (`musicbrainz_trackid`, `musicbrainz_artistid`, `musicbrainz_releasegroupid`). The app writes the same tags to every file it downloads and uses them to recognise a track by id instead of by name, so this script is what gives files from other sources (rips, old downloads, hand-copied folders) the same treatment. An album that is a known release is shown as `[verified]` and takes its MusicBrainz spelling, so `Vol. 4 (2009 Remastered Version)` becomes `Vol 4`; `[keep]` means MusicBrainz did not recognise the album and it was left as is. MusicBrainz sheds load with `503 busy` answers even at 1 request per second; the script waits the second it asks for and tries again, up to eight times, which clears nearly all of them. When MusicBrainz still cannot be reached the file is skipped and counted, never retagged from local data, and the run stops after three such files in a row; rerun later.
+
+Its naming rules are the same ones the app uses when it downloads, and the test suite checks that they stay identical (see [PROCESS_FLOW.md](../../PROCESS_FLOW.md), rules M2 and M6 to M9). A track without a real album goes to `Artist/Single/`. Folders emptied by a move are removed.
+
+```bash
+python3 sanitize_tracks.py                      # interactive dry run
+python3 sanitize_tracks.py --apply              # ask before each change
+python3 sanitize_tracks.py --apply --yes --structure artist_album   # only ask on ambiguous albums
+python3 sanitize_tracks.py --yolo               # no questions at all
+```
+
+`--yolo` applies every change without confirmation, keeps the `Artist/Album/Track` layout unless `--structure` says otherwise, and when a track has no album and matches several releases it takes the first option: albums before EPs and singles, studio before live, earliest first. The pick is printed so you can see what it chose. Flagged files (possibly wrong audio or a live recording) and files MusicBrainz could not be reached for are still skipped.
+
+Needs network access to musicbrainz.org (1 request per second).
+
+### fix_track_numbers.py
+
+Strips disc-track prefixes such as `2-07 ` and downloader slugs such as `08-dan_le_sac-` from filenames, artist tags and artist folders. Real names such as `50 Cent` or `8-Bit Arcade` are left alone.
+
+When the clean name already exists next to the prefixed file, the two are compared byte for byte. An identical prefixed copy is deleted as a duplicate. A different one is reported as `[skip]` and left for you to check; nothing is overwritten.
+
+```bash
+python3 fix_track_numbers.py
+python3 fix_track_numbers.py --apply
+```
+
+### fix_sync_conflicts.py
+
+Recovers files that a sync tool renamed to `Name.sync-conflict-20260405-124555-SQLJ4CR.flac` or `Name_ter_conflict__20260405124555.flac`. Nothing is overwritten or deleted in the first pass:
+
+- if the original name is free, the conflict copy is renamed back to it;
+- otherwise it becomes `Name_to_check.flac` for you to compare.
+
+Two optional passes clean up the `_to_check` files:
+
+```bash
+python3 fix_sync_conflicts.py --apply                                 # recover conflict copies
+python3 fix_sync_conflicts.py --resolve-duplicates --apply            # flac beats mp3: keep the better format
+python3 fix_sync_conflicts.py --dedupe-identical --apply              # drop byte-identical or near-identical copies
+python3 fix_sync_conflicts.py --dedupe-identical --size-tolerance-mb 0 --apply   # exact matches only
+```
+
+### merge_duplicate_folders.py
+
+Merges sibling folders that are the same name once case and punctuation are ignored (`AC_DC`, `ACDC`, `Ac/Dc`). The name without `_` or `/` wins. Files already present in the kept folder are deleted from the duplicate. Only folders under the same parent are compared, so the same artist under two playlists is never merged.
+
+```bash
+python3 merge_duplicate_folders.py --root "$MUSIC_PATH/Punk.Pool.Party"
+python3 merge_duplicate_folders.py --root "$MUSIC_PATH/Punk.Pool.Party" --apply
+python3 merge_duplicate_folders.py          # pick a playlist folder from a menu
+```
+
+### dedupe_music.py
+
+Finds tracks whose full relative path is the same once case and punctuation are ignored, and keeps one copy. Prefers the file without `_` and with the shorter name. A `.flac` and an `.mp3` of the same song are not treated as duplicates.
+
+```bash
+python3 dedupe_music.py
+python3 dedupe_music.py --apply
+```
+
+### find_nested_genre_dupes.py
+
+Reports playlist folders that contain a copy of themselves, for example `Stoner.Blues.Rock/Stoner.Blues.Rock/...`, and lists any track that only exists in the nested copy. With `--flatten` it moves everything up into the real folder and removes the nested one.
+
+```bash
+python3 find_nested_genre_dupes.py
+python3 find_nested_genre_dupes.py --flatten
+python3 find_nested_genre_dupes.py --flatten --apply
+```
+
+### remove_empty_folders.py
+
+Deletes empty folders, deepest first, so a parent that becomes empty is removed too. It only ever calls `rmdir`, which fails on a folder with files in it, so nothing with content can be removed.
+
+```bash
+python3 remove_empty_folders.py
+python3 remove_empty_folders.py --apply
+```
+
+## Plex and ListenBrainz
+
+### plex_rate_playlist.py
+
+Gives every track in one Plex playlist the same star rating. The app does the rest on its next cycle: 4 and 5 stars are loved on ListenBrainz (or Last.fm), 1 star deletes the track from Plex, disk and every ListenBrainz playlist. Handy for purging a playlist of cover versions in one go.
+
+```bash
+python3 plex_rate_playlist.py --playlist "My Playlist" --stars 5
+python3 plex_rate_playlist.py --playlist "Covers" --stars 1 --dry-run
+```
+
+### sync_playlists_to_lb.py
+
+Makes your ListenBrainz playlists match your Plex playlists. The app's cycle treats ListenBrainz as the source of truth and only ever adds to it; this script is the rectifier for the other direction, with Plex as the source of truth. A Plex playlist with no ListenBrainz counterpart is created and pushed. One that exists gets the tracks it lacks added and the tracks that are not in Plex removed. Smart playlists are included, `Discover Weekly` and `Release Radar` are never touched.
+
+Tracks are compared by MusicBrainz recording id. With `MUSIC_PATH` set the id is read from each file's `musicbrainz_trackid` tag, the one the app writes on download and `sanitize_tracks.py` writes to older files, so the comparison is exact. Set `PLEX_MUSIC_PATH` when Plex sees the music under a different path than this machine. A file without an id falls back to a MusicBrainz lookup by name that only accepts an exact title and artist match. The log says how many tracks came from tags and how many from lookups.
+
+```bash
+python3 sync_playlists_to_lb.py --dry-run        # show what would be added and removed
+python3 sync_playlists_to_lb.py                  # do it
+python3 sync_playlists_to_lb.py --no-remove      # add only, like the app
+python3 sync_playlists_to_lb.py --playlist Metal # one playlist (repeatable)
+```
+
+Run `--dry-run` first: a track you removed from ListenBrainz by hand but still have in the Plex playlist comes back, because Plex is the source of truth here.
+
+Two safeguards for libraries that are not sanitized yet. A Plex track that cannot be identified, typically because a YouTube uploader is stored as its artist (`HRco045 - Joey Risdon - The Show Never Ends`), is never added, and a ListenBrainz entry whose words all appear in such a track is kept rather than removed. The summary counts these tracks; run `sanitize_tracks.py` on them and sync again.
+
+Run it where the files are (on the NAS, with `MUSIC_PATH` set) so the ids come from the tags. Without that every track needs one or two MusicBrainz requests at one per second: a few thousand tracks take hours the first time. Point `MB_CACHE_FILE` at the app's cache file so those lookups are shared with the app.
+
+### export_plex_playlists.py
+
+Writes every Plex audio playlist to `src/plex_playlists.json`, the optional file the app reads through `PLEX_PLAYLISTS_JSON`. Useful as a backup or to feed playlists from a Plex server the container cannot reach.
+
+```bash
+python3 export_plex_playlists.py                      # writes src/plex_playlists.json
+python3 export_plex_playlists.py /some/other/path.json
+```
