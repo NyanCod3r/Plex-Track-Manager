@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.0](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.9.1...v0.10.0) (2026-12-12)
+
+
+### Features
+
+* MusicBrainz ids in files, id-first matching, 503 retry, live-recording filter, playlist rectifier ([49f8a1e](https://github.com/NyanCod3r/Plex-Track-Manager/commit/49f8a1e22f44d45c2b723df4cab00137f12d1e76))
+
 ## [0.9.1](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.9.0...v0.9.1) (2026-12-08)
 
 
