@@ -30,7 +30,7 @@ Plex-Track-Manager syncs your Plex listening habits to ListenBrainz, generates *
 - **1-Star rating cleanup** - Delete unwanted tracks from Plex, disk, and all ListenBrainz playlists
 - **Continuous sync** - Runs in a loop with configurable wait time
 - **Docker support** - Ready-to-use container
-- **Tools** - Metadata management is hard, you can clean up the mess with a simple script in tools/scripts
+- **Maintenance scripts** - Repair naming, tags, duplicates and sync conflicts in the library, bulk-rate a playlist, or run the ListenBrainz playlist sync once: see [tools/scripts/README.md](tools/scripts/README.md)
 
 ---
 
@@ -60,9 +60,10 @@ Plex-Track-Manager syncs your Plex listening habits to ListenBrainz, generates *
 | `PLEX_PLAYLISTS_JSON` | Path to a `plex_playlists.json` seed file used as an additional playlist source. | No | `/app/src/plex_playlists.json` |
 | `UNMATCHED_TRACKS_JSON` | Path to a directory where per-playlist JSON files of unmatched tracks are saved. One file per playlist, named `<playlist>.json`. Only written when there are tracks with no MBID match. | No | |
 | `MB_CACHE_FILE` | Path to persist the MusicBrainz MBID lookup cache between runs. Speeds up sync after the first cycle. Must be on a persistent volume in Docker. | No | `/data/mb_cache.json` |
+| `MBID_INDEX_FILE` | Path of the index of MusicBrainz recording ids found in your local files' tags. Lets the app recognise a track by id instead of by name and skip re-reading unchanged files each cycle. Must be on a persistent volume in Docker. | No | `/data/mbid_index.json` |
 | `PLEX_MUSIC_PATH` | The folder `MUSIC_PATH` corresponds to *as Plex sees it*, used to find the libraries to scan after downloads. Needed when Plex and this container mount the music under different paths (e.g. `/Volume3/Music` on the Plex host vs `/music` here). | No | same as `MUSIC_PATH` |
 | `PLEX_SCAN_LIBRARIES` | Comma-separated Plex music library names to scan in full after downloads, as an alternative to `PLEX_MUSIC_PATH`. | No | |
-| `QUARANTINE_PATH` | Where downloads that fail validation (wrong video) are moved. | No | `<MUSIC_PATH>/_quarantine` |
+| `QUARANTINE_PATH` | Where downloads that fail validation (wrong video, live recording, wrong length) are moved. A quarantined track is not downloaded again until its file is removed from this folder. | No | `<MUSIC_PATH>/_quarantine` |
 | `DURATION_TOLERANCE` | Seconds a download may differ from the expected track length before it is quarantined. | No | `300` |
 
 An empty value is treated as unset, so the default applies.
@@ -205,11 +206,17 @@ With the same two variables set, every sync cycle will also:
 4. Check every track in every ListenBrainz playlist against your Plex library
 5. Download any tracks not found in Plex via yt-dlp
 
-Tracks are matched to MusicBrainz recording MBIDs before being added to ListenBrainz. Tracks with no MBID match are skipped and optionally saved to `UNMATCHED_TRACKS_JSON`. Each playlist gets its own file named `<playlist>.json` inside that directory, written immediately after the playlist is processed.
+Tracks are matched to MusicBrainz recording MBIDs before being added to ListenBrainz. A hit is only accepted when its title and artist credit are the ones asked for (ignoring case, punctuation and bracketed qualifiers such as `(2009 Remaster)`), so a cover or a different song by a similar name is never sent as yours. Tracks with no MBID match are skipped and optionally saved to `UNMATCHED_TRACKS_JSON`. Each playlist gets its own file named `<playlist>.json` inside that directory, written immediately after the playlist is processed.
 
-Duplicate detection uses MBIDs rather than artist/title strings, so tracks imported from Spotify or other sources (which may use canonical MusicBrainz artist names) are correctly recognised as already present and not re-added.
+Duplicate detection uses MBIDs rather than artist/title strings, so tracks imported from Spotify or other sources (which may use canonical MusicBrainz artist names) are correctly recognised as already present and not re-added. When a Plex track's file is reachable under `MUSIC_PATH` (with `PLEX_MUSIC_PATH` mapping Plex's paths), its id is read from the file's own `musicbrainz_trackid` tag and no lookup is needed.
+
+The cycle only ever adds to ListenBrainz. To make ListenBrainz match Plex, removals included, run `tools/scripts/sync_playlists_to_lb.py` (see [tools/scripts/README.md](tools/scripts/README.md)).
+
+The same ids are written into every downloaded file (`musicbrainz_trackid`, plus the artist, release and release-group ids when the source knows them). At the start of each cycle the app indexes the ids found in the tags under `MUSIC_PATH` (cached in `MBID_INDEX_FILE`, so only new or changed files are read). A ListenBrainz, Discover Weekly or Release Radar track whose recording id is already in a local file is never downloaded again, wherever that file lives, and a file found by name gets the id backfilled so it is matched by id from then on. Files that came from elsewhere have no id until `tools/scripts/sanitize_tracks.py` has tagged them; until then they are matched by name as before.
 
 MBID lookups are cached in memory and optionally persisted to `MB_CACHE_FILE`. The first sync cycle performs one MusicBrainz API request per track (rate-limited to 1 req/sec). Subsequent cycles skip already-cached lookups, making sync significantly faster.
+
+MusicBrainz sheds load with `503 busy` answers even for clients that stay under its rate limit. A lookup that gets one is retried for the time MusicBrainz asks (`Retry-After`), up to six attempts. A lookup that still fails is never cached as "no match": the track is skipped for this cycle, counted in the log as "MusicBrainz unreachable", left out of the unmatched file, and looked up again next cycle. After five failed lookups in a row, lookups pause for five minutes so an outage does not stall the cycle. Only hits are persisted to `MB_CACHE_FILE`; genuine misses are remembered for the life of the process and looked up again after a restart.
 
 ---
 

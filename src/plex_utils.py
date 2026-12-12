@@ -10,7 +10,7 @@ Handles:
 """
 
 from typing import List, Dict, Optional
-from common_utils import createFolder
+from common_utils import createFolder, SYNC_STATE_FILE
 from plexapi.server import PlexServer
 from youtubesearchpython import VideosSearch
 
@@ -18,6 +18,7 @@ import warnings
 warnings.filterwarnings("ignore", module="eyed3.id3.frames")
 
 import difflib
+import json
 import logging
 import os
 import re
@@ -89,6 +90,8 @@ def strip_words(text: str) -> str:
         return text
     text = str(text)
     for word in sorted(STRIP_WORDS, key=len, reverse=True):
+        # a bracketed group that contains a junk word goes entirely: "Vol. 4 (2009 Remastered Version)" -> "Vol. 4"
+        text = re.sub(r"\s*[\(\[][^\)\]]*" + re.escape(word) + r"[^\)\]]*[\)\]]", "", text, flags=re.IGNORECASE)
         text = re.sub(re.escape(word), "", text, flags=re.IGNORECASE)
     text = re.sub(r"[\(\[]\s*[\)\]]", "", text)
     text = re.sub(r"\s*-\s*$", "", text)
@@ -165,6 +168,43 @@ _COMMON_WORDS = {
 }
 
 
+# ---------------------------------------------------------------------------
+# Live-recording detection (M16: identical in app and sanitizer)
+#
+# YouTube's best "Artist - Title" hit is often a concert upload. Its title says
+# so: "Metallica: Orion (Turin, Italy - February 10, 2018)", "(Live at Wembley
+# 1986)", "@ Wacken 2019". Such a file must not be filed and tagged as the
+# studio recording.
+# ---------------------------------------------------------------------------
+MONTHS = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?"
+LIVE_MARKERS = [
+    r"\blive\b", r"\bunplugged\b", r"\btour\b", r"\bfestival\b", r"\bconcert\b",
+    r"\brehearsals?\b", r"\bsoundcheck\b", r"\bbootleg\b",
+    # "February 10, 2018" / "10 February 2018"
+    r"\b" + MONTHS + r"\s+\d{1,2}(?:st|nd|rd|th)?,?\s+(?:19|20)\d{2}\b",
+    r"\b\d{1,2}(?:st|nd|rd|th)?\s+" + MONTHS + r",?\s+(?:19|20)\d{2}\b",
+    # 10/02/2018, 10.02.18, 2018-02-10
+    r"\b\d{1,2}[./-]\d{1,2}[./-](?:\d{2}|(?:19|20)\d{2})\b",
+    r"\b(?:19|20)\d{2}-\d{2}-\d{2}\b",
+    # "(Turin, Italy - ...2018)" / "@ Wacken 2019": a place plus a year
+    r"[\(\[][^\)\]]*,\s*[A-Za-z .]+\s*[-\u2013|][^\)\]]*(?:19|20)\d{2}[^\)\]]*[\)\]]",
+    r"@\s*[A-Za-z][^()\[\]]*(?:19|20)\d{2}",
+]
+_LIVE_RE = re.compile("|".join(LIVE_MARKERS), re.IGNORECASE)
+
+
+def looks_live(text, expected_title=""):
+    """
+    True when text (a YouTube or tag title) describes a live recording while
+    the track asked for is not itself a live track ("Live Wire" stays fine).
+    """
+    if not text or not _LIVE_RE.search(str(text)):
+        return False
+    if expected_title and _LIVE_RE.search(str(expected_title)):
+        return False
+    return True
+
+
 def _significant_words(text: str) -> set:
     """
     Lowercase word tokens after stripping junk, minus common filler words.
@@ -189,6 +229,23 @@ def _metadata_mismatch(old_artist: str, old_title: str, new_artist: str, new_tit
     if not old_a and not old_t:
         return False  # nothing embedded to compare against
     return not (old_a & new_a) and not (old_t & new_t)
+
+
+def _best_youtube_candidate(candidates: list, artist_name: str, track_name: str) -> tuple:
+    """
+    Pick the best (key, title) from YouTube search candidates by title score.
+    Titles that describe a live recording are skipped (unless the track asked
+    for is itself live). Returns (key, title, score), key None when nothing fits.
+    """
+    best_key, best_title, best_score = None, None, 0.0
+    for key, title in candidates:
+        if looks_live(title, track_name):
+            logging.debug(f"\U0001F3A4 [YOUTUBE] Skipping live recording: '{title}'")
+            continue
+        score = _youtube_title_score(title, artist_name, track_name)
+        if score > best_score:
+            best_key, best_title, best_score = key, title, score
+    return best_key, best_title, best_score
 
 
 def _youtube_title_score(title: str, artist_name: str, track_name: str) -> float:
@@ -234,6 +291,8 @@ def _download_is_valid(filepath: str, artist_name: str, track_name: str, expecte
     emb_artist, emb_title = _read_embedded_artist_title(filepath)
     if _metadata_mismatch(emb_artist, emb_title, artist_name, track_name):
         return False, f"metadata mismatch (got '{emb_artist} - {emb_title}')"
+    if looks_live(emb_title, track_name):
+        return False, f"live recording (got '{emb_title}')"
     return True, ""
 
 
@@ -288,12 +347,19 @@ def ensure_local_files(tracks: list, playlist_name: str, music_path: str):
     Ensure all tracks in the list are downloaded locally.
 
     File structure: MUSIC_PATH/<Playlist>/<Artist>/<Album>/<Artist - Track>.flac|mp3
+
+    Tracks may carry MusicBrainz ids (mbid, artist_mbid, release_mbid,
+    release_group_mbid). A track whose recording id is already in a local
+    file's tags is never downloaded again, wherever that file lives; the ids
+    are written to every new download and backfilled into name-matched files.
     """
     if not music_path:
         logging.error("\U0000274C [DOWNLOAD] MUSIC_PATH not specified.")
         return
 
     load_known_artists(music_path)
+    if _mbid_index_root != music_path:
+        load_mbid_index(music_path)
 
     logging.debug(f"\U0001F4C2 [{playlist_name}] Checking local files for {len(tracks)} tracks...")
 
@@ -313,7 +379,6 @@ def ensure_local_files(tracks: list, playlist_name: str, music_path: str):
         safe_track = sanitizeFilename(track_name)
 
         album_folder = os.path.join(playlist_folder, safe_artist, safe_album)
-        createFolder(album_folder)
 
         prefer_flac = (os.environ.get("PREFER_FLAC") or "true").lower() in ["true", "1", "yes"]
         file_ext = "flac" if prefer_flac else "mp3"
@@ -324,12 +389,26 @@ def ensure_local_files(tracks: list, playlist_name: str, music_path: str):
             logging.debug(f"[{playlist_name}] Skipping previously-quarantined: '{safe_artist} - {safe_track}'")
             continue
 
+        # 1. By MusicBrainz id: exact, and finds the file wherever it lives under MUSIC_PATH.
+        mb_ids = track_mb_ids(track)
+        existing = find_by_mbid(mb_ids.get("musicbrainz_trackid", ""))
+        if existing:
+            logging.debug(f"\U00002705 [{playlist_name}] Already exists (MusicBrainz id): "
+                          f"'{os.path.relpath(existing, music_path)}'")
+            continue
+
+        # 2. By name in the expected album folder; backfill the id so step 1 finds it next time.
+        createFolder(album_folder)
         if track_exists_in_directory(album_folder, safe_track):
             logging.debug(f"\U00002705 [{playlist_name}] Already exists: '{safe_artist} - {safe_track}'")
+            if mb_ids:
+                ensure_mbid_tag(find_track_in_directory(album_folder, safe_track), mb_ids)
             continue
 
         if find_and_rename_track_by_tag(album_folder, artist_name, track_name, expected_filepath):
             logging.debug(f"\U0001F504 [{playlist_name}] Found by metadata, renamed: '{safe_artist} - {safe_track}'")
+            if mb_ids:
+                ensure_mbid_tag(expected_filepath, mb_ids)
             continue
 
         if expected_filepath in queued_paths:
@@ -338,13 +417,13 @@ def ensure_local_files(tracks: list, playlist_name: str, music_path: str):
         queued_paths.add(expected_filepath)
         logging.debug(f"\U00002B07\uFE0F  [{playlist_name}] Missing track, queued for download: '{safe_artist} - {safe_track}'")
         duration = track.get("duration")
-        download_queue.append((album_folder, track_name, artist_name, album_name, expected_filepath, duration))
+        download_queue.append((album_folder, track_name, artist_name, album_name, expected_filepath, duration, mb_ids))
 
     if download_queue:
         logging.info(f"\U0001F4E5 [{playlist_name}] Downloading {len(download_queue)} missing tracks...")
         download_delay = float(os.environ.get("DOWNLOAD_DELAY", "") or "0.1")
-        for idx, (output_folder, track_name, artist_name, album_name, expected_filepath, duration) in enumerate(download_queue, 1):
-            download_track(output_folder, track_name, artist_name, expected_filepath, playlist_name, album_name, duration, quarantine_dir)
+        for idx, (output_folder, track_name, artist_name, album_name, expected_filepath, duration, mb_ids) in enumerate(download_queue, 1):
+            download_track(output_folder, track_name, artist_name, expected_filepath, playlist_name, album_name, duration, quarantine_dir, mb_ids)
             if idx < len(download_queue):
                 time.sleep(download_delay)
         logging.debug(f"\U00002705 [{playlist_name}] Download batch complete ({len(download_queue)} tracks processed)")
@@ -391,11 +470,7 @@ def search_youtube_for_track(artist_name: str, track_name: str) -> Optional[str]
                     if vid and title:
                         candidates.append((vid, title))
             if candidates:
-                best_id, best_title, best_score = None, None, 0.0
-                for vid, title in candidates:
-                    score = _youtube_title_score(title, safe_artist, safe_track)
-                    if score > best_score:
-                        best_id, best_title, best_score = vid, title, score
+                best_id, best_title, best_score = _best_youtube_candidate(candidates, safe_artist, safe_track)
                 if best_id and best_score >= YOUTUBE_MIN_SCORE:
                     url = f"https://www.youtube.com/watch?v={best_id}"
                     logging.debug(f"\U00002705 [YOUTUBE] Found via yt-dlp: {url} ('{best_title}', score={best_score:.2f})")
@@ -408,14 +483,9 @@ def search_youtube_for_track(artist_name: str, track_name: str) -> Optional[str]
         search_result = videos_search.result()
         if search_result and isinstance(search_result, dict):
             results = search_result.get("result", [])
-            best_url, best_title, best_score = None, None, 0.0
-            for video in results:
-                if not (video and isinstance(video, dict) and video.get("link")):
-                    continue
-                title = video.get("title", "") or ""
-                score = _youtube_title_score(title, safe_artist, safe_track)
-                if score > best_score:
-                    best_url, best_title, best_score = video["link"], title, score
+            candidates = [(video["link"], video.get("title", "") or "") for video in results
+                          if video and isinstance(video, dict) and video.get("link")]
+            best_url, best_title, best_score = _best_youtube_candidate(candidates, safe_artist, safe_track)
             if best_url and best_score >= YOUTUBE_MIN_SCORE:
                 logging.debug(f"\U00002705 [YOUTUBE] Found via YoutubeSearchPython: {best_url} ('{best_title}', score={best_score:.2f})")
                 youtube_url_cache[search_query] = best_url
@@ -561,35 +631,229 @@ def track_in_plex_library(plex, artist: str, title: str) -> bool:
     return False
 
 
-def track_exists_in_directory(folder: str, track_title: str) -> bool:
+
+# ---------------------------------------------------------------------------
+# MusicBrainz id index of the local files
+#
+# Every file the app downloads gets its MusicBrainz recording id written to the
+# musicbrainz_trackid tag (sanitize_tracks.py does the same for older files).
+# The index maps those ids to paths under MUSIC_PATH, so "do we have this
+# track?" is answered by id instead of by fuzzy name matching whenever the
+# source knows the id (ListenBrainz playlists, Discover Weekly, Release Radar).
+#
+# Tag reads are cached in MBID_INDEX_FILE keyed by path + mtime + size, so a
+# refresh only opens files that are new or changed since the last cycle.
+# ---------------------------------------------------------------------------
+MBID_INDEX_FILE = os.environ.get("MBID_INDEX_FILE", "") or os.path.join(
+    os.path.dirname(SYNC_STATE_FILE) or ".", "mbid_index.json")
+MB_TAG_KEYS = ("musicbrainz_trackid", "musicbrainz_artistid", "musicbrainz_albumid", "musicbrainz_releasegroupid")
+AUDIO_EXTS = (".flac", ".mp3")
+
+_mbid_index: dict = {}        # relpath -> {"mbid": str, "mtime": float, "size": int}
+_mbid_to_path: dict = {}      # recording mbid -> relpath
+_mbid_index_root: Optional[str] = None
+
+
+def _read_file_mbid(path: str) -> str:
+    """Return the musicbrainz_trackid tag of an audio file, or '' when absent/unreadable."""
+    try:
+        audio = mutagen.File(path, easy=True)
+        if not audio:
+            return ""
+        values = audio.get("musicbrainz_trackid") or []
+        return str(values[0]).strip() if values else ""
+    except Exception:
+        return ""
+
+
+def _load_mbid_index_file() -> dict:
+    try:
+        with open(MBID_INDEX_FILE, "r") as fh:
+            data = json.load(fh)
+        files = data.get("files", {}) if isinstance(data, dict) else {}
+        return files if isinstance(files, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_mbid_index_file() -> None:
+    try:
+        folder = os.path.dirname(MBID_INDEX_FILE)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+        tmp = MBID_INDEX_FILE + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump({"root": _mbid_index_root, "files": _mbid_index}, fh)
+        os.replace(tmp, MBID_INDEX_FILE)
+    except Exception as exc:
+        logging.warning(f"\u26A0\uFE0F  [MBID] Could not save index to '{MBID_INDEX_FILE}': {exc}")
+
+
+def load_mbid_index(music_path: str) -> None:
     """
-    Check FLAC first, then MP3 for the track (filename + metadata match).
+    Build (or refresh) the recording-id index of every .flac/.mp3 under
+    music_path. Call once per cycle: it re-reads tags only for files that are
+    new or whose size/mtime changed, and forgets files that are gone.
+    """
+    global _mbid_index, _mbid_to_path, _mbid_index_root
+    if not music_path or not os.path.isdir(music_path):
+        _mbid_index, _mbid_to_path, _mbid_index_root = {}, {}, music_path
+        return
+    cached = _load_mbid_index_file() if _mbid_index_root != music_path else _mbid_index
+    fresh: dict = {}
+    reused = read = 0
+    for dirpath, dirnames, filenames in os.walk(music_path):
+        dirnames[:] = [d for d in dirnames if not d.startswith((".", "_"))]
+        for name in filenames:
+            if not name.lower().endswith(AUDIO_EXTS):
+                continue
+            full = os.path.join(dirpath, name)
+            try:
+                st = os.stat(full)
+            except OSError:
+                continue
+            rel = os.path.relpath(full, music_path)
+            entry = cached.get(rel)
+            if entry and entry.get("mtime") == st.st_mtime and entry.get("size") == st.st_size:
+                fresh[rel] = entry
+                reused += 1
+                continue
+            fresh[rel] = {"mbid": _read_file_mbid(full), "mtime": st.st_mtime, "size": st.st_size}
+            read += 1
+            if read % 1000 == 0:
+                logging.info(f"[MBID] Reading tags... {read} files so far")
+    _mbid_index, _mbid_index_root = fresh, music_path
+    _mbid_to_path = {e["mbid"]: rel for rel, e in fresh.items() if e.get("mbid")}
+    if read or set(fresh) != set(cached) or not os.path.exists(MBID_INDEX_FILE):
+        _save_mbid_index_file()
+    tagged = len(_mbid_to_path)
+    logging.info(f"[MBID] Local index: {len(fresh)} file(s), {tagged} with a MusicBrainz id "
+                 f"({read} tag(s) read, {reused} from cache)")
+    if fresh and tagged < len(fresh) // 2:
+        logging.info("[MBID] Most files have no MusicBrainz id yet: run tools/scripts/sanitize_tracks.py "
+                     "once to tag them, new downloads are tagged automatically")
+
+
+def find_by_mbid(mbid: str) -> Optional[str]:
+    """Absolute path of the local file carrying this recording id, or None."""
+    if not mbid or not _mbid_index_root:
+        return None
+    rel = _mbid_to_path.get(mbid)
+    if not rel:
+        return None
+    full = os.path.join(_mbid_index_root, rel)
+    if os.path.exists(full):
+        return full
+    _mbid_to_path.pop(mbid, None)
+    _mbid_index.pop(rel, None)
+    return None
+
+
+def local_mbid_set() -> set:
+    """All recording ids found in local file tags."""
+    return set(_mbid_to_path)
+
+
+def register_file_mbid(path: str, mbid: str) -> None:
+    """Record a (just written) file in the index so the same cycle does not fetch it twice."""
+    if not mbid or not _mbid_index_root:
+        return
+    try:
+        st = os.stat(path)
+    except OSError:
+        return
+    rel = os.path.relpath(path, _mbid_index_root)
+    _mbid_index[rel] = {"mbid": mbid, "mtime": st.st_mtime, "size": st.st_size}
+    _mbid_to_path[mbid] = rel
+    _save_mbid_index_file()
+
+
+def track_mb_ids(track: dict) -> dict:
+    """
+    Map a source track dict ({mbid, artist_mbid, release_mbid,
+    release_group_mbid}) to the tag names mutagen understands. Empty ids are
+    left out so an existing tag is never blanked.
+    """
+    pairs = (
+        ("musicbrainz_trackid", track.get("mbid")),
+        ("musicbrainz_artistid", track.get("artist_mbid")),
+        ("musicbrainz_albumid", track.get("release_mbid")),
+        ("musicbrainz_releasegroupid", track.get("release_group_mbid")),
+    )
+    return {k: str(v).strip() for k, v in pairs if v and str(v).strip()}
+
+
+def _apply_mb_ids(audio, mb_ids: dict) -> None:
+    for key in MB_TAG_KEYS:
+        value = (mb_ids or {}).get(key)
+        if value:
+            audio[key] = value
+
+
+def ensure_mbid_tag(path: str, mb_ids: dict) -> bool:
+    """
+    Backfill MusicBrainz ids into a file that already exists but was downloaded
+    before ids were written (or came from elsewhere). Returns True when the
+    file was changed. Never overwrites an existing recording id.
+    """
+    mbid = (mb_ids or {}).get("musicbrainz_trackid", "")
+    if not mbid or not path or not os.path.isfile(path):
+        return False
+    try:
+        audio = mutagen.File(path, easy=True)
+        if audio is None:
+            return False
+        current = audio.get("musicbrainz_trackid") or []
+        if current and str(current[0]).strip():
+            register_file_mbid(path, str(current[0]).strip())
+            return False
+        _apply_mb_ids(audio, mb_ids)
+        audio.save()
+        register_file_mbid(path, mbid)
+        logging.debug(f"\U0001F3F7\uFE0F  [MBID] Tagged existing file with MusicBrainz id: '{os.path.basename(path)}'")
+        return True
+    except Exception as exc:
+        logging.warning(f"\u26A0\uFE0F  [MBID] Could not tag '{path}': {exc}")
+        return False
+
+
+def find_track_in_directory(folder: str, track_title: str) -> Optional[str]:
+    """
+    Return the path of the file matching the track title inside folder
+    (FLAC first, then MP3; filename match, then title-tag match), or None.
     """
     try:
         normalized_track = normalize_for_matching(track_title)
 
-        for ext in (".flac", ".mp3"):
+        for ext in AUDIO_EXTS:
             for filename in os.listdir(folder):
                 if not filename.lower().endswith(ext):
                     continue
+                filepath = os.path.join(folder, filename)
                 if " - " in filename:
                     fn_track = filename.split(" - ", 1)[1].rsplit(".", 1)[0]
                     if normalize_for_matching(fn_track) == normalized_track:
                         logging.debug(f"Found existing {ext.upper()} by filename: '{filename}'")
-                        return True
+                        return filepath
                 try:
-                    filepath = os.path.join(folder, filename)
                     af = mutagen.File(filepath, easy=True)
                     if af:
                         tag_title = af.get("title", [None])[0]
                         if tag_title and normalize_for_matching(tag_title) == normalized_track:
                             logging.debug(f"Found existing {ext.upper()} by metadata: '{filename}'")
-                            return True
+                            return filepath
                 except Exception:
                     pass
     except FileNotFoundError:
-        return False
-    return False
+        return None
+    return None
+
+
+def track_exists_in_directory(folder: str, track_title: str) -> bool:
+    """
+    Check FLAC first, then MP3 for the track (filename + metadata match).
+    """
+    return find_track_in_directory(folder, track_title) is not None
 
 
 def find_and_rename_track_by_tag(folder: str, artist_name: str, track_title: str, expected_filepath: str) -> bool:
@@ -628,7 +892,7 @@ def find_and_rename_track_by_tag(folder: str, artist_name: str, track_title: str
     return False
 
 
-def write_audio_metadata(filepath: str, artist: str, title: str, album: str = "") -> bool:
+def write_audio_metadata(filepath: str, artist: str, title: str, album: str = "", mb_ids: dict = None) -> bool:
     """
     Overwrite the embedded tags of a downloaded audio file with clean,
     source-of-truth metadata so Plex does not pick up YouTube junk such as
@@ -638,6 +902,8 @@ def write_audio_metadata(filepath: str, artist: str, title: str, album: str = ""
     - Maps missing/placeholder albums ("Unknown Album", "[standalone
       recordings]", ...) to "Single".
     - Clears YouTube-specific tags (synopsis, purl, comment, description).
+    - Writes the MusicBrainz ids in mb_ids (see track_mb_ids) when given, so
+      the file can be found by id afterwards.
     """
     if not artist and not title:
         return False
@@ -658,15 +924,19 @@ def write_audio_metadata(filepath: str, artist: str, title: str, album: str = ""
                 audio.pop(key, None)
             except Exception:
                 pass
+        _apply_mb_ids(audio, mb_ids)
         audio.save()
-        logging.debug(f"\U0001F3F7\uFE0F  [METADATA] Tagged '{os.path.basename(filepath)}': {artist} - {title}")
+        if mb_ids and mb_ids.get("musicbrainz_trackid"):
+            register_file_mbid(filepath, mb_ids["musicbrainz_trackid"])
+        logging.debug(f"\U0001F3F7\uFE0F  [METADATA] Tagged '{os.path.basename(filepath)}': {artist} - {title}"
+                      + (f" [mbid {mb_ids['musicbrainz_trackid']}]" if mb_ids and mb_ids.get("musicbrainz_trackid") else ""))
         return True
     except Exception as exc:
         logging.warning(f"\u26A0\uFE0F  [METADATA] Failed to tag '{filepath}': {exc}")
         return False
 
 
-def download_track(output_folder: str, track_name: str, artist_name: str, expected_filepath: str, playlist_name: str = "Unknown", album_name: str = "", expected_duration=None, quarantine_dir: str = None):
+def download_track(output_folder: str, track_name: str, artist_name: str, expected_filepath: str, playlist_name: str = "Unknown", album_name: str = "", expected_duration=None, quarantine_dir: str = None, mb_ids: dict = None):
     """
     Download a single track using YouTube search + yt-dlp.
     Format is determined by PREFER_FLAC (default: true).
@@ -721,7 +991,7 @@ def download_track(output_folder: str, track_name: str, artist_name: str, expect
                         _quarantine_file(filepath, quarantine_dir, reason)
                         track_download_failure(playlist_name, artist_name, track_name)
                         return False
-                    write_audio_metadata(filepath, artist_name, track_name, album_name)
+                    write_audio_metadata(filepath, artist_name, track_name, album_name, mb_ids)
                     logging.debug(f"\U00002705 [{playlist_name}] Downloaded: {f}")
                 track_download_success(playlist_name, artist_name, track_name)
                 return True
@@ -744,7 +1014,7 @@ def download_track(output_folder: str, track_name: str, artist_name: str, expect
                             _quarantine_file(filepath, quarantine_dir, reason)
                             track_download_failure(playlist_name, artist_name, track_name)
                             return False
-                        write_audio_metadata(filepath, artist_name, track_name, album_name)
+                        write_audio_metadata(filepath, artist_name, track_name, album_name, mb_ids)
                         logging.debug(f"\U00002705 [{playlist_name}] Downloaded (MP3 fallback): {f}")
                     track_download_success(playlist_name, artist_name, track_name)
                     return True

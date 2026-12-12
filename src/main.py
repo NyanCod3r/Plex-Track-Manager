@@ -31,6 +31,8 @@ from plex_utils import (
     trigger_plex_scan,
     normalize_for_matching,
     clean_track_title,
+    load_mbid_index,
+    local_mbid_set,
 )
 from listenbrainz_utils import (
     sync_playlists_to_lb,
@@ -155,6 +157,7 @@ def main():
             cycle_start = time.time()
             reset_stats()
             logging.info(f"\U0001F501 [CYCLE {cycle}] Starting sync cycle")
+            load_mbid_index(music_path)
 
             discover_tracks, radar_tracks = [], []
             if lb_token:
@@ -193,10 +196,11 @@ def main():
 
             if lb_token:
                 log_step(4, total_steps, "Plex playlists \u2192 ListenBrainz")
-                sync_playlists_to_lb(plex, plex_json_path, lb_token, lb_username, mb_cache_file, unmatched_tracks_file)
+                sync_playlists_to_lb(plex, plex_json_path, lb_token, lb_username, mb_cache_file, unmatched_tracks_file,
+                                     music_path=music_path, plex_music_path=os.environ.get("PLEX_MUSIC_PATH", ""))
                 log_step(5, total_steps, "ListenBrainz playlists \u2192 Plex downloads")
                 plex_track_set = build_plex_track_set(plex)
-                plex_mbid_set = get_plex_mbid_set()
+                plex_mbid_set = get_plex_mbid_set() | local_mbid_set()
                 check_lb_missing_tracks(plex_track_set, plex_mbid_set, lb_token, lb_username, music_path)
 
             log_step(total_steps - 1, total_steps, "Plex library scan")
@@ -223,8 +227,9 @@ def check_lb_missing_tracks(plex_track_set: set, plex_mbid_set: set, lb_token: s
     and download them via yt-dlp.
 
     Strategy (in order of reliability):
-    1. MBID match against plex_mbid_set  — fast O(1), covers all app-synced tracks.
-    2. Text match against plex_track_set — fallback for tracks with no cached MBID.
+    1. MBID match against plex_mbid_set  — fast O(1): ids in local file tags plus
+       ids the Plex→LB sync resolved for Plex tracks.
+    2. Text match against plex_track_set — fallback for tracks with no known MBID.
        Requires re-fetching the playlist with fetch_metadata=True (MusicBrainz names).
     Only playlists that have tracks surviving step 1 trigger a second API call.
     """
@@ -275,7 +280,9 @@ def check_lb_missing_tracks(plex_track_set: set, plex_mbid_set: set, lb_token: s
             if norm_key in plex_track_set:
                 continue  # found via text match
             album = meta.get("album", "")
-            missing.append({"title": title, "artist": artist, "album": album, "duration": meta.get("duration")})
+            missing.append({"title": title, "artist": artist, "album": album, "duration": meta.get("duration"),
+                            "mbid": t["mbid"], "artist_mbid": meta.get("artist_mbid", ""),
+                            "release_mbid": meta.get("release_mbid", "")})
 
         if missing:
             logging.info(f"\U0001F4E5 [LB] '{pl['title']}': {len(missing)}/{len(tracks)} track(s) not in Plex, downloading...")

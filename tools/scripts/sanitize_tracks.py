@@ -8,7 +8,9 @@ sanitize_tracks.py - Clean up yt-dlp metadata / naming junk in the music library
 3. Strips a configurable list of junk words ("official video", "official audio",
    "vevo", "rhino", ...) from the names "with nothing".
 4. Re-pulls canonical metadata (artist/title/album) from MusicBrainz - the same
-   database ListenBrainz references - so tags come from the source.
+   database ListenBrainz references - so tags come from the source, and writes
+   the MusicBrainz recording / artist / release-group ids into the tags so Plex
+   and other tools can match the file exactly.
 5. When a track appears on several releases, lets you choose album vs single.
 6. Lets you choose the folder structure, and normalises file/folder names with no
    special characters (AC/DC -> ACDC, rain_dead -> Rain Dead).
@@ -17,8 +19,10 @@ Usage:
     python3 sanitize_tracks.py                     # dry-run, interactive
     python3 sanitize_tracks.py --apply             # move + retag
     python3 sanitize_tracks.py --apply --yes       # auto-confirm (still asks albums)
+    python3 sanitize_tracks.py --yolo              # no questions at all: apply, auto-confirm,
+                                                   # pick the earliest studio album, default layout
     python3 sanitize_tracks.py --structure artist
-    python3 sanitize_tracks.py --root /path/to/music
+    python3 sanitize_tracks.py --root /path/to/music  # or set MUSIC_PATH
 
 Requires: mutagen, requests.
 """
@@ -90,6 +94,9 @@ YOUTUBE_JUNK_TAGS = ("comment", "description", "synopsis", "purl")
 MUSICBRAINZ_API = "https://musicbrainz.org/ws/2"
 USER_AGENT = "plex-track-manager-sanitizer/1.0 (https://github.com/NyanCod3r/Plex-Track-Manager)"
 MB_RATE_LIMIT = 1.0  # seconds between MusicBrainz requests
+MB_MAX_ATTEMPTS = 8  # tries per request while MusicBrainz answers 503 "busy"
+MB_MAX_RETRY_WAIT = 10  # seconds; Retry-After is honoured up to this
+MB_MAX_CONSECUTIVE_FAILURES = 3  # stop the run when MusicBrainz is down, instead of skipping every file slowly
 
 # Folder structures (relative to the playlist folder the track is in):
 FOLDER_STRUCTURES = {
@@ -160,6 +167,8 @@ def strip_words(text):
         return text
     text = str(text)
     for word in sorted(STRIP_WORDS, key=len, reverse=True):
+        # a bracketed group that contains a junk word goes entirely: "Vol. 4 (2009 Remastered Version)" -> "Vol. 4"
+        text = re.sub(r"\s*[\(\[][^\)\]]*" + re.escape(word) + r"[^\)\]]*[\)\]]", "", text, flags=re.IGNORECASE)
         text = re.sub(re.escape(word), "", text, flags=re.IGNORECASE)
     text = re.sub(r"[\(\[]\s*[\)\]]", "", text)
     text = re.sub(r"\s*-\s*$", "", text)
@@ -181,9 +190,10 @@ SINGLE_ALIASES = {
 
 
 def normalize_album(album):
-    """Map '[standalone recordings]' and friends to 'Single'; otherwise return as-is."""
+    """Return 'Single' when the album is missing or a known placeholder (rule M9).
+    Must stay identical to plex_utils.normalize_album (tests check this)."""
     if not album:
-        return ""
+        return "Single"
     key = str(album).strip().strip("[]").strip().lower()
     if key in SINGLE_ALIASES:
         return "Single"
@@ -220,6 +230,43 @@ def radical_mismatch(old_artist, old_title, new_artist, new_title):
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Live-recording detection (M16: identical in app and sanitizer)
+#
+# YouTube's best "Artist - Title" hit is often a concert upload. Its title says
+# so: "Metallica: Orion (Turin, Italy - February 10, 2018)", "(Live at Wembley
+# 1986)", "@ Wacken 2019". Such a file must not be filed and tagged as the
+# studio recording.
+# ---------------------------------------------------------------------------
+MONTHS = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?"
+LIVE_MARKERS = [
+    r"\blive\b", r"\bunplugged\b", r"\btour\b", r"\bfestival\b", r"\bconcert\b",
+    r"\brehearsals?\b", r"\bsoundcheck\b", r"\bbootleg\b",
+    # "February 10, 2018" / "10 February 2018"
+    r"\b" + MONTHS + r"\s+\d{1,2}(?:st|nd|rd|th)?,?\s+(?:19|20)\d{2}\b",
+    r"\b\d{1,2}(?:st|nd|rd|th)?\s+" + MONTHS + r",?\s+(?:19|20)\d{2}\b",
+    # 10/02/2018, 10.02.18, 2018-02-10
+    r"\b\d{1,2}[./-]\d{1,2}[./-](?:\d{2}|(?:19|20)\d{2})\b",
+    r"\b(?:19|20)\d{2}-\d{2}-\d{2}\b",
+    # "(Turin, Italy - ...2018)" / "@ Wacken 2019": a place plus a year
+    r"[\(\[][^\)\]]*,\s*[A-Za-z .]+\s*[-\u2013|][^\)\]]*(?:19|20)\d{2}[^\)\]]*[\)\]]",
+    r"@\s*[A-Za-z][^()\[\]]*(?:19|20)\d{2}",
+]
+_LIVE_RE = re.compile("|".join(LIVE_MARKERS), re.IGNORECASE)
+
+
+def looks_live(text, expected_title=""):
+    """
+    True when text (a YouTube or tag title) describes a live recording while
+    the track asked for is not itself a live track ("Live Wire" stays fine).
+    """
+    if not text or not _LIVE_RE.search(str(text)):
+        return False
+    if expected_title and _LIVE_RE.search(str(expected_title)):
+        return False
+    return True
+
+
 def read_tags(path):
     try:
         audio = mutagen.File(path, easy=True)
@@ -241,7 +288,9 @@ def read_tags(path):
     return tags
 
 
-def write_tags(path, artist, title, album):
+def write_tags(path, artist, title, album, mb_ids=None):
+    """Write clean tags. mb_ids: {musicbrainz_trackid, musicbrainz_artistid, musicbrainz_releasegroupid};
+    only the ids that were found are written, an existing id is never blanked."""
     try:
         audio = mutagen.File(path, easy=True)
         if audio is None:
@@ -252,6 +301,12 @@ def write_tags(path, artist, title, album):
         audio["albumartist"] = artist
         if album:
             audio["album"] = album
+        for key, value in (mb_ids or {}).items():
+            if value:
+                try:
+                    audio[key] = value
+                except Exception as exc:
+                    log.debug("Cannot write %s to '%s': %s", key, path, exc)
         for key in YOUTUBE_JUNK_TAGS:
             try:
                 audio.pop(key, None)
@@ -309,15 +364,25 @@ def derive_query(path, tags):
 # ---------------------------------------------------------------------------
 
 _last_mb_request = 0.0
+_last_mb_error = ""
 _canonical_cache = {}
 
 
 def _mb_get(path, params):
-    global _last_mb_request
-    for attempt in range(3):
+    """GET from MusicBrainz. Returns the JSON, or None after MB_MAX_ATTEMPTS
+    failed attempts with the reason in _last_mb_error.
+
+    MusicBrainz sheds load with 503 "busy" answers (X-RateLimit-Zone: global)
+    even for clients that stay under 1 req/s; it says how long to wait in
+    Retry-After (usually 1s). Those are honoured, with a gentle increase, so a
+    shed request is simply tried again a moment later instead of waiting 30s."""
+    global _last_mb_request, _last_mb_error
+    _last_mb_error = ""
+    for attempt in range(MB_MAX_ATTEMPTS):
         elapsed = time.time() - _last_mb_request
         if elapsed < MB_RATE_LIMIT:
             time.sleep(MB_RATE_LIMIT - elapsed)
+        wait = min(1 + attempt, MB_MAX_RETRY_WAIT)
         try:
             resp = requests.get(
                 f"{MUSICBRAINZ_API}{path}",
@@ -326,22 +391,36 @@ def _mb_get(path, params):
                 timeout=25,
             )
             _last_mb_request = time.time()
-            resp.raise_for_status()
-            return resp.json()
+            if resp.status_code in (429, 503) or resp.status_code >= 500:
+                _last_mb_error = f"HTTP {resp.status_code}, MusicBrainz busy"
+                try:
+                    wait = min(max(int(resp.headers.get("Retry-After", 1)), 1), MB_MAX_RETRY_WAIT) + attempt
+                except ValueError:
+                    pass
+            else:
+                resp.raise_for_status()
+                return resp.json()
         except Exception as exc:
             _last_mb_request = time.time()
-            log.debug("MusicBrainz request failed (attempt %d, %s): %s", attempt + 1, path, exc)
-            time.sleep(1.5)
+            _last_mb_error = str(exc)
+        log.debug("MusicBrainz request failed (attempt %d/%d, %s): %s, waiting %ds",
+                  attempt + 1, MB_MAX_ATTEMPTS, path, _last_mb_error, wait)
+        time.sleep(wait)
+    log.warning("MusicBrainz: %s after %d attempts", _last_mb_error, MB_MAX_ATTEMPTS)
     return None
 
 
 def _search_recordings(query, limit=10):
+    """List of recordings, [] when nothing matched, None when MusicBrainz could not be reached."""
     data = _mb_get(
         "/recording/",
-        {"query": query, "fmt": "json", "limit": limit,
-         "inc": "artist-credits+releases+release-groups"},
+        # The search endpoint ignores "inc": artist credits and releases
+        # (with release groups) are part of every search result anyway.
+        {"query": query, "fmt": "json", "limit": limit},
     )
-    return (data or {}).get("recordings", [])
+    if data is None:
+        return None
+    return data.get("recordings", [])
 
 
 def _first_artist_name(rec):
@@ -351,65 +430,105 @@ def _first_artist_name(rec):
     return ""
 
 
+def _first_artist_id(rec):
+    ac = rec.get("artist-credit") or []
+    if ac:
+        return (ac[0].get("artist") or {}).get("id") or ""
+    return ""
+
+
+def _release_group_key(rec_release):
+    rg = rec_release.get("release-group") or {}
+    return _folder_key(rg.get("title") or rec_release.get("title") or "")
+
+
+def _pick_recording(recs, album_hint):
+    """The recording whose releases include the album the file is filed under; else the best search hit."""
+    if album_hint:
+        hint = _folder_key(_bare_album(album_hint))
+        for rec in recs:
+            for rel in rec.get("releases", []):
+                if (rel.get("status") or "Official") == "Official" and _release_group_key(rel) == hint:
+                    return rec
+    return recs[0]
+
+
 _TYPE_ORDER = {"Album": 0, "Single": 1, "EP": 2}
 
 
 def _collect_release_groups(recordings):
     """
-    Extract a deduped, ordered list of {album, type, date} from recordings,
-    skipping compilations / soundtracks / live noise that is rarely the "real"
-    album for the track.
+    Deduped, ordered list of {album, type, date, secondary} release groups for
+    the recordings, Official releases only. Release groups with a secondary type
+    (Live, Compilation, Soundtrack, Remix, Demo, ...) are only offered when no
+    plain studio release exists at all, so bootlegs never bury the real album.
     """
-    options = []
-    seen = set()
+    plain, other = [], []
+    seen = {}
     for rec in recordings:
         for rel in rec.get("releases", []):
+            if (rel.get("status") or "Official") != "Official":
+                continue
             rg = rel.get("release-group") or {}
             album = rg.get("title") or rel.get("title") or ""
-            ptype = rg.get("primary-type") or "unknown"
+            ptype = rg.get("primary-type") or ""
             secondary = rg.get("secondary-types") or []
-            date = rg.get("first-release-date") or rel.get("first-release-date") or ""
-            if not album:
+            date = (rg.get("first-release-date") or rel.get("date") or "")[:4]
+            if not album or ptype not in _TYPE_ORDER:
                 continue
             if normalize_album(album) == "Single":
-                album = "Single"
-                ptype = "Single"
-            if ptype not in _TYPE_ORDER:
-                continue
-            if "Compilation" in secondary or "Soundtrack" in secondary:
-                continue
-            key = (album.lower(), ptype)
+                album, ptype = "Single", "Single"
+            key = rg.get("id") or (album.lower(), ptype)
             if key in seen:
+                # search results only carry per-release dates: keep the earliest one for the group
+                if date and (not seen[key]["date"] or date < seen[key]["date"]):
+                    seen[key]["date"] = date
                 continue
-            seen.add(key)
-            options.append({"album": album, "type": ptype, "date": (date or "")[:4]})
+            opt = {"album": album, "type": ptype, "date": date, "secondary": secondary, "rg_id": rg.get("id") or ""}
+            seen[key] = opt
+            (other if secondary else plain).append(opt)
+    options = plain or other
     options.sort(key=lambda o: (_TYPE_ORDER.get(o["type"], 9), o["date"] or "9999"))
     return options
 
 
-def canonical_metadata(artist, title):
+def canonical_metadata(artist, title, album_hint=""):
     """
-    Resolve canonical {artist, title, options} from MusicBrainz (the database
-    ListenBrainz references). Returns None when nothing can be found.
+    Resolve {artist, title, options, mbid, artist_id} from MusicBrainz (the
+    database ListenBrainz references).
+    Returns None when MusicBrainz knows no such recording, and {"error": why}
+    when MusicBrainz could not be reached (not cached, so a later file retries).
     """
     key = (artist.lower(), title.lower())
     if key in _canonical_cache:
         return _canonical_cache[key]
 
-    result = None
-    # A single plain search is fast; higher limit surfaces both the album and
-    # any single release-group for the "album vs single" choice.
-    recs = _search_recordings(f'recording:"{title}" AND artist:"{artist}"', limit=25)
-    if recs:
-        canon_title = recs[0].get("title") or title
-        canon_artist = ""
-        for rec in recs:
-            canon_artist = _first_artist_name(rec)
-            if canon_artist:
-                break
+    # One search, maximum page size: a well-covered song has dozens of live
+    # recordings and the studio album must not fall off the end of the page.
+    recs = _search_recordings(f'recording:"{title}" AND artist:"{artist}"', limit=100)
+    if recs == []:
+        # Same looser fallback the app uses; keep only hits that are really this song.
+        loose = _search_recordings(f"{title} {artist}", limit=100)
+        if loose is None:
+            recs = None
+        else:
+            t_key, a_key = _folder_key(title), _folder_key(artist)
+            recs = [r for r in loose
+                    if _folder_key(r.get("title") or "") == t_key and _folder_key(_first_artist_name(r)) == a_key]
+    if recs is None:
+        return {"error": _last_mb_error or "request failed"}
 
-        options = _collect_release_groups(recs)
-        result = {"artist": canon_artist or artist, "title": canon_title or title, "options": options}
+    result = None
+    if recs:
+        rec = _pick_recording(recs, album_hint)
+        canon_artist = _first_artist_name(rec) or next((_first_artist_name(r) for r in recs if _first_artist_name(r)), "")
+        result = {
+            "artist": canon_artist or artist,
+            "title": rec.get("title") or title,
+            "options": _collect_release_groups(recs),
+            "mbid": rec.get("id") or "",
+            "artist_id": _first_artist_id(rec),
+        }
 
     _canonical_cache[key] = result
     return result
@@ -434,6 +553,11 @@ def choose_structure(default="artist_album"):
         print("  Invalid choice.")
 
 
+_album_choice_cache = {}
+MAX_ALBUM_OPTIONS = 15
+AUTO_PICK_ALBUM = False  # --yolo: take the first option (earliest studio album) instead of asking
+
+
 def choose_album(options, current_album, artist, title):
     """
     Pick the album for a track. Returns (album, type).
@@ -441,34 +565,56 @@ def choose_album(options, current_album, artist, title):
     If the track already has a meaningful album (from its tag or folder) it is
     kept unchanged. Only when there is no existing album do we consult
     MusicBrainz and, if genuinely ambiguous, ask to choose album vs single.
+    An answer is remembered for the run, so the same song in several files or
+    formats is asked once.
     """
     cur = strip_words(current_album) or ""
     if cur:
         return cur, "keep"
 
     if not options:
-        return "Unknown Album", "unknown"
+        return "Single", "single"
     if len(options) == 1:
         opt = options[0]
         return opt["album"], opt["type"]
 
+    key = (artist.lower(), title.lower())
+    if key in _album_choice_cache:
+        return _album_choice_cache[key]
+
+    options = options[:MAX_ALBUM_OPTIONS]
+    if AUTO_PICK_ALBUM:
+        # Options are sorted album > EP > single, earliest first, studio releases
+        # before live/compilation ones, so the first is the best guess.
+        opt = options[0]
+        others = ", ".join(o["album"] for o in options[1:4]) + (", ..." if len(options) > 4 else "")
+        print(f"  Auto-picked album '{opt['album']}' [{opt['type']}{', ' + opt['date'] if opt['date'] else ''}]"
+              f" over: {others}")
+        result = (opt["album"], opt["type"])
+        _album_choice_cache[key] = result
+        return result
     print(f"\n  Ambiguous - '{artist} - {title}' has no album and matches several releases:")
     for i, opt in enumerate(options, 1):
+        kind = ", ".join([opt["type"]] + opt.get("secondary", []))
         date = f", {opt['date']}" if opt["date"] else ""
-        print(f"    {i}. {opt['album']}  [{opt['type']}{date}]")
-    print("    s. Treat as a single (no album folder)")
+        print(f"    {i}. {opt['album']}  [{kind}{date}]")
+    print("    s. Treat as a single (goes to Artist/Single/)")
     print("    c. Enter a custom album name")
     while True:
         ans = ask("  Choose album: ", "1").lower()
         if ans == "s":
-            return "", "single"
-        if ans == "c":
+            result = ("Single", "single")
+        elif ans == "c":
             custom = ask("  Album name: ", "")
-            return strip_words(custom) or "Unknown Album", "custom"
-        if ans.isdigit() and 1 <= int(ans) <= len(options):
+            result = (strip_words(custom) or "Single", "custom")
+        elif ans.isdigit() and 1 <= int(ans) <= len(options):
             opt = options[int(ans) - 1]
-            return opt["album"], opt["type"]
-        print("    Invalid choice.")
+            result = (opt["album"], opt["type"])
+        else:
+            print("    Invalid choice.")
+            continue
+        _album_choice_cache[key] = result
+        return result
 
 
 # ---------------------------------------------------------------------------
@@ -476,25 +622,47 @@ def choose_album(options, current_album, artist, title):
 # ---------------------------------------------------------------------------
 
 
-def playlist_base(root, path):
-    """Return the top-level folder (the 'playlist') that contains `path`."""
-    rel = os.path.relpath(path, root)
-    parts = rel.split(os.sep)
-    if parts and parts[0] not in (".", ".."):
-        return os.path.join(root, parts[0])
-    return os.path.dirname(path)
+def _folder_key(name):
+    return re.sub(r"[^a-z0-9]", "", sanitize_name(name).lower())
 
 
-def current_album_hint(root, path):
+def _bare_album(album):
+    """Album name without junk words and without any bracketed qualifier:
+    'Vol. 4 (2009 Remastered Version)' -> 'Vol. 4'."""
+    return re.sub(r"\s*[\(\[][^\)\]]*[\)\]]", "", strip_words(album or "")).strip()
+
+
+def canonical_album(current_album, options):
+    """The MusicBrainz release group whose title is the file's current album (ignoring
+    bracketed qualifiers and junk words), or None when it is not one of the options."""
+    key = _folder_key(_bare_album(current_album))
+    if not key:
+        return None
+    for opt in options:
+        if _folder_key(opt["album"]) == key:
+            return opt
+    return None
+
+
+def locate(root, path, artist_names):
     """
-    Guess the current album from the folder layout <playlist>/<artist>/<album>/<file>.
-    Returns '' when there is no album folder.
+    Work out where a file sits and return (playlist_base, album_folder).
+
+    Two layouts are recognised:
+      <root>/<playlist>/<artist>/<album>/<file>   root is the music folder
+      <root>/<artist>/<album>/<file>              root is one playlist folder
+    The second is detected when the top-level folder is the track's artist, so
+    `--root /music/Punk.Pool.Party` works as well as `--root /music`.
+    album_folder is '' when the file is not inside an album folder.
     """
     rel = os.path.relpath(path, root)
     parts = rel.split(os.sep)
-    if len(parts) >= 4:
-        return parts[-2]
-    return ""
+    if parts[0] in (".", ".."):
+        return os.path.dirname(path), ""
+    wanted = {_folder_key(a) for a in artist_names if a}
+    if len(parts) >= 2 and _folder_key(parts[0]) in wanted:
+        return root, (parts[-2] if len(parts) >= 3 else "")
+    return os.path.join(root, parts[0]), (parts[-2] if len(parts) >= 4 else "")
 
 
 def build_new_path(base, structure, artist, title, album, ext):
@@ -503,23 +671,37 @@ def build_new_path(base, structure, artist, title, album, ext):
     filename = f"{artist} - {title}{ext}"
     if structure == "flat":
         return os.path.join(base, filename)
-    if structure == "artist" or not album:
+    if structure == "artist":
         return os.path.join(base, artist, filename)
-    album = sanitize_name(album) or "Unknown Album"
+    album = sanitize_name(normalize_album(album))  # never "Unknown Album", never no folder (M9)
     return os.path.join(base, artist, album, filename)
 
 
-def move_file(src, dst):
+def remove_empty_parents(path, stop_at):
+    """Remove `path` and its parents while they are empty, never going above `stop_at`."""
+    stop_at = os.path.abspath(stop_at)
+    current = os.path.abspath(path)
+    while current != stop_at and current.startswith(stop_at + os.sep):
+        try:
+            os.rmdir(current)  # fails on non-empty folders, so nothing with files is touched
+        except OSError:
+            return
+        current = os.path.dirname(current)
+
+
+def move_file(src, dst, base=None):
     if os.path.abspath(src) == os.path.abspath(dst):
         return src
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     if os.path.exists(dst):
-        base, ext = os.path.splitext(dst)
+        stem, ext = os.path.splitext(dst)
         i = 1
-        while os.path.exists(f"{base} ({i}){ext}"):
+        while os.path.exists(f"{stem} ({i}){ext}"):
             i += 1
-        dst = f"{base} ({i}){ext}"
+        dst = f"{stem} ({i}){ext}"
     shutil.move(src, dst)
+    if base:
+        remove_empty_parents(os.path.dirname(src), base)
     return dst
 
 
@@ -548,30 +730,64 @@ def process_track(path, root, structure, apply_changes, auto_yes, stats):
         stats["skipped"] += 1
         return None
 
-    canon = canonical_metadata(q_artist, q_title)
+    old_artist = (tags.get("artist") or [""])[0]
+    old_title = (tags.get("title") or [""])[0]
+    old_mbid = (tags.get("musicbrainz_trackid") or [""])[0]
+
+    # The YouTube title (kept in the title tag or the filename) often says the
+    # audio is a concert recording. Never file that as the studio track.
+    stem = os.path.splitext(os.path.basename(path))[0]
+    live_hint = next((t for t in (old_title, stem) if looks_live(t, q_title)), "")
+    if live_hint:
+        print("\n" + "=" * 78)
+        print(f"  {os.path.relpath(path, root)}")
+        print(f"  Triggered by: {', '.join(f'{w} (in {src})' for w, src in triggered.items())}")
+        print(f"  OLD  title : {old_title}")
+        print(f"  \u26A0\uFE0F  WARNING: this looks like a LIVE recording ('{live_hint}'),")
+        print(f"      not the studio track '{q_artist} - {q_title}'. Not retagged; delete it or")
+        print("      rate it 1 star in Plex so the app removes it.")
+        print("  -> skipped (live recording?)")
+        stats["flagged"] += 1
+        return None
+
+    _, folder_album = locate(root, path, (q_artist, old_artist))
+    raw_album = (tags.get("album") or [""])[0] or folder_album
+
+    canon = canonical_metadata(q_artist, q_title, raw_album)
+    if canon and canon.get("error"):
+        print(f"\n  {os.path.relpath(path, root)}")
+        print(f"  -> skipped, MusicBrainz could not be reached ({canon['error']}); rerun later")
+        stats["mb_failed"] += 1
+        stats["mb_failed_run"] = stats.get("mb_failed_run", 0) + 1
+        if stats["mb_failed_run"] >= MB_MAX_CONSECUTIVE_FAILURES:
+            return "mb_down"
+        return None
+    stats["mb_failed_run"] = 0
+    mb_ids = {}
     if canon and canon.get("artist") and canon.get("title"):
         artist = canon["artist"]
         title = canon["title"]
         options = canon["options"]
         src = "MusicBrainz"
+        mb_ids = {"musicbrainz_trackid": canon.get("mbid", ""), "musicbrainz_artistid": canon.get("artist_id", "")}
     else:
         artist = q_artist
         title = q_title
         options = []
-        src = "local (no MusicBrainz match)"
+        src = "local (MusicBrainz has no such recording)"
 
-    raw_album = (tags.get("album") or [""])[0]
-    if not raw_album:
-        raw_album = current_album_hint(root, path)
-    current_album = normalize_album(raw_album)
+    base, folder_album = locate(root, path, (artist, q_artist, old_artist))
+    raw_album = (tags.get("album") or [""])[0] or folder_album
+    # Empty -> "" here (not "Single") so choose_album still consults MusicBrainz for album-less files.
+    current_album = normalize_album(raw_album) if raw_album else ""
     album, album_type = choose_album(options, current_album, artist, title)
+    chosen = canonical_album(album, options) if options else None
+    if chosen:
+        album, album_type = chosen["album"], ("verified" if album_type == "keep" else album_type)
+        mb_ids["musicbrainz_releasegroupid"] = chosen.get("rg_id", "")
     album = normalize_album(album)
 
-    base = playlist_base(root, path)
     new_path = build_new_path(base, structure, artist, title, album, ext)
-
-    old_artist = (tags.get("artist") or [""])[0]
-    old_title = (tags.get("title") or [""])[0]
     mismatch = radical_mismatch(old_artist, old_title, artist, title)
 
     print("\n" + "=" * 78)
@@ -582,9 +798,11 @@ def process_track(path, root, structure, apply_changes, auto_yes, stats):
     print(f"  OLD  artist: {old_artist}")
     print(f"  OLD  title : {old_title}")
     print(f"  OLD  album : {raw_album}")
+    print(f"  OLD  MBID  : {old_mbid or '(none)'}")
     print(f"  NEW  artist: {artist}")
     print(f"  NEW  title : {title}")
-    print(f"  NEW  album : {album or '(single / none)'}  [{album_type}]")
+    print(f"  NEW  album : {album}  [{album_type}]")
+    print(f"  NEW  MBID  : {mb_ids.get('musicbrainz_trackid') or '(none found, existing tag kept)'}")
     print(f"  NEW  path  : {os.path.relpath(new_path, root)}")
     if mismatch:
         print("  \u26A0\uFE0F  WARNING: original artist/title share no words with this track -")
@@ -608,9 +826,9 @@ def process_track(path, root, structure, apply_changes, auto_yes, stats):
             stats["skipped"] += 1
             return None
 
-    ok = write_tags(path, artist, title, album)
+    ok = write_tags(path, artist, title, album, mb_ids)
     try:
-        moved = move_file(path, new_path)
+        moved = move_file(path, new_path, base)
     except Exception as exc:
         log.warning("Failed to move '%s': %s", path, exc)
         stats["errors"] += 1
@@ -627,23 +845,32 @@ def process_track(path, root, structure, apply_changes, auto_yes, stats):
 
 def main():
     parser = argparse.ArgumentParser(description="Sanitise yt-dlp metadata/naming junk in the music library.")
-    parser.add_argument("--root", default=os.path.dirname(os.path.abspath(__file__)),
-                        help="Music root folder (default: this script's folder).")
+    parser.add_argument("--root", default=os.environ.get("MUSIC_PATH"),
+                        help="Music root folder (default: $MUSIC_PATH).")
     parser.add_argument("--structure", choices=list(FOLDER_STRUCTURES),
                         help="Folder structure (default: ask interactively).")
     parser.add_argument("--apply", action="store_true", help="Apply changes (default is dry-run).")
     parser.add_argument("--yes", action="store_true", help="Auto-confirm non-ambiguous changes.")
+    parser.add_argument("--yolo", action="store_true",
+                        help="No questions: implies --apply --yes, picks the earliest studio album when a "
+                             "track has none, and uses --structure artist_album unless given.")
     parser.add_argument("--verbose", action="store_true", help="Debug logging.")
     args = parser.parse_args()
+    if args.yolo:
+        global AUTO_PICK_ALBUM
+        args.apply = args.yes = AUTO_PICK_ALBUM = True
+        args.structure = args.structure or "artist_album"
 
     setup_logging(args.verbose)
+    if not args.root:
+        parser.error("pass --root or set MUSIC_PATH")
     root = os.path.abspath(args.root)
     if not os.path.isdir(root):
         log.error("Music root does not exist: %s", root)
         return 1
 
     structure = args.structure or choose_structure()
-    mode = "APPLY" if args.apply else "DRY-RUN (no changes written)"
+    mode = "YOLO (apply everything, no questions)" if args.yolo else "APPLY" if args.apply else "DRY-RUN (no changes written)"
     print(f"\nRoot: {root}")
     print(f"Structure: {structure}  ->  {FOLDER_STRUCTURES[structure]}")
     print(f"Mode: {mode}")
@@ -658,13 +885,18 @@ def main():
                 files.append(os.path.join(dirpath, fn))
     files.sort()
 
-    stats = {"applied": 0, "preview": 0, "skipped": 0, "flagged": 0, "unreadable": 0, "errors": 0}
+    stats = {"applied": 0, "preview": 0, "skipped": 0, "flagged": 0, "unreadable": 0, "errors": 0, "mb_failed": 0}
     print(f"Scanning {len(files)} audio file(s)...\n")
 
     for path in files:
         try:
-            if process_track(path, root, structure, args.apply, args.yes, stats) == "quit":
+            outcome = process_track(path, root, structure, args.apply, args.yes, stats)
+            if outcome == "quit":
                 print("\nQuit requested.")
+                break
+            if outcome == "mb_down":
+                print(f"\nMusicBrainz failed {MB_MAX_CONSECUTIVE_FAILURES} times in a row: stopping. "
+                      "Nothing was changed for those files; rerun later.")
                 break
         except KeyboardInterrupt:
             print("\nInterrupted.")
@@ -685,6 +917,8 @@ def main():
     print(f"  Errors  : {stats['errors']}")
     if stats["unreadable"]:
         print(f"  Unreadable files: {stats['unreadable']}")
+    if stats["mb_failed"]:
+        print(f"  MusicBrainz unreachable: {stats['mb_failed']} file(s) not touched, rerun later")
     return 0
 
 

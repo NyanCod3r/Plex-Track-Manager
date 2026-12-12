@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""
+dedupe_music.py - Remove duplicate tracks (same artist+title, different naming).
+
+The app and the sanitize script previously used different naming conventions
+(case, "/" vs "_", title-case), so the same track got downloaded twice.
+
+Groups files by a normalized full path (lowercase, non-alphanumeric stripped)
+and keeps one copy of each group.
+
+Usage:
+    python3 dedupe_music.py             # dry-run (preview only)
+    python3 dedupe_music.py --apply     # actually delete duplicates
+"""
+
+import argparse
+import os
+import re
+
+AUDIO_EXTS = (".flac", ".mp3")
+
+
+def norm_key(path, root):
+    """Normalized identity: path relative to root, lowercase, non-alphanumeric removed."""
+    rel = os.path.relpath(path, root)
+    return re.sub(r"[^a-z0-9]", "", rel.lower())
+
+
+def keep_score(path):
+    """Lower = prefer to keep. Prefer the new convention (no '_', shorter name)."""
+    name = os.path.basename(path)
+    score = 0
+    if "_" in name:
+        score += 1000  # old convention used '_' for '/'
+    score += len(name)
+    return score
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Remove duplicate tracks.")
+    parser.add_argument("--root", default=os.environ.get("MUSIC_PATH"), help="Music root folder (default: $MUSIC_PATH).")
+    parser.add_argument("--apply", action="store_true", help="Actually delete (default dry-run).")
+    args = parser.parse_args()
+
+    if not args.root:
+        parser.error("pass --root or set MUSIC_PATH")
+    root = os.path.abspath(args.root)
+    dry_run = not args.apply
+
+    files = []
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for fn in filenames:
+            if fn.lower().endswith(AUDIO_EXTS):
+                files.append(os.path.join(dirpath, fn))
+
+    groups = {}
+    for p in files:
+        groups.setdefault(norm_key(p, root), []).append(p)
+
+    removed = 0
+    for key, paths in sorted(groups.items()):
+        if len(paths) < 2:
+            continue
+        paths.sort(key=keep_score)
+        keep = paths[0]
+        print(f"DUPLICATE ({len(paths)}x): keep {os.path.relpath(keep, root)}")
+        for p in paths[1:]:
+            print(f"  {'[would remove]' if dry_run else '[removed]'} {os.path.relpath(p, root)}")
+            if dry_run:
+                removed += 1
+                continue
+            try:
+                os.remove(p)
+                removed += 1
+            except OSError as exc:
+                print(f"    error: {exc}")
+
+    print(f"\n{'Would remove' if dry_run else 'Removed'} {removed} duplicate file(s).")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

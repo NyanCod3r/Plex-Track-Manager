@@ -35,6 +35,29 @@ class TestGetLastfmNetwork(unittest.TestCase):
         self.assertIsNone(result)
 
 
+class TestCheckLbMissingTracks(unittest.TestCase):
+
+    @patch("main.time.sleep")
+    @patch("main.ensure_local_files")
+    @patch("main.get_lb_playlist_tracks")
+    @patch("main.get_lb_playlists", return_value=[{"title": "Metal", "mbid": "pl-1"}])
+    def test_missing_track_keeps_its_musicbrainz_ids(self, _pls, mock_tracks, mock_ensure, _sleep):
+        from main import check_lb_missing_tracks
+
+        bare = [{"title": "", "creator": "", "album": "", "index": 0, "mbid": "rec-1", "duration": None},
+                {"title": "", "creator": "", "album": "", "index": 1, "mbid": "rec-have", "duration": None}]
+        meta = [dict(bare[0], title="Snowblind", creator="Black Sabbath", album="Vol 4",
+                     artist_mbid="art-1", release_mbid="rel-1", duration=330.0)]
+        mock_tracks.side_effect = [bare, meta]
+
+        check_lb_missing_tracks(set(), {"rec-have"}, "token", "user", "/music")
+
+        mock_ensure.assert_called_once_with(
+            [{"title": "Snowblind", "artist": "Black Sabbath", "album": "Vol 4", "duration": 330.0,
+              "mbid": "rec-1", "artist_mbid": "art-1", "release_mbid": "rel-1"}],
+            "Metal", "/music")
+
+
 class TestProcessOneStarDeletions(unittest.TestCase):
 
     @patch("main.delete_plex_track")
@@ -96,6 +119,120 @@ class TestEnsureLocalFiles(unittest.TestCase):
         ensure_local_files(tracks, "Release Radar", "/tmp/music")
 
         mock_dl.assert_called_once()
+
+
+class TestEnsureLocalFilesByMbid(unittest.TestCase):
+    """Tracks that carry a MusicBrainz id are matched by id before any name matching."""
+
+    @patch("plex_utils.download_track")
+    @patch("plex_utils.track_exists_in_directory")
+    @patch("plex_utils.find_by_mbid", return_value="/tmp/music/Other.Playlist/Artist/Album/Artist - Track.flac")
+    @patch("plex_utils.createFolder")
+    def test_file_found_by_id_anywhere_skips_name_check_and_download(self, _folder, mock_find, mock_exists, mock_dl):
+        from plex_utils import ensure_local_files
+
+        tracks = [{"title": "Track", "artist": "Artist", "album": "Album", "mbid": "rec-1"}]
+        ensure_local_files(tracks, "Discover Weekly", "/tmp/music")
+
+        mock_find.assert_called_once_with("rec-1")
+        mock_exists.assert_not_called()
+        mock_dl.assert_not_called()
+
+    @patch("plex_utils.ensure_mbid_tag")
+    @patch("plex_utils.find_track_in_directory", return_value="/tmp/music/PL/Artist/Album/Artist - Track.flac")
+    @patch("plex_utils.track_exists_in_directory", return_value=True)
+    @patch("plex_utils.find_by_mbid", return_value=None)
+    @patch("plex_utils.createFolder")
+    def test_name_match_backfills_ids_into_existing_file(self, _folder, _find, _exists, _path, mock_tag):
+        from plex_utils import ensure_local_files
+
+        tracks = [{"title": "Track", "artist": "Artist", "album": "Album", "mbid": "rec-1", "artist_mbid": "art-1"}]
+        ensure_local_files(tracks, "PL", "/tmp/music")
+
+        mock_tag.assert_called_once_with(
+            "/tmp/music/PL/Artist/Album/Artist - Track.flac",
+            {"musicbrainz_trackid": "rec-1", "musicbrainz_artistid": "art-1"})
+
+    @patch("plex_utils.download_track")
+    @patch("plex_utils.find_and_rename_track_by_tag", return_value=False)
+    @patch("plex_utils.track_exists_in_directory", return_value=False)
+    @patch("plex_utils.find_by_mbid", return_value=None)
+    @patch("plex_utils.createFolder")
+    def test_download_receives_ids(self, _folder, _find, _exists, _rename, mock_dl):
+        from plex_utils import ensure_local_files
+
+        tracks = [{"title": "Track", "artist": "Artist", "album": "Album", "mbid": "rec-1",
+                   "release_group_mbid": "rg-1"}]
+        ensure_local_files(tracks, "PL", "/tmp/music")
+
+        self.assertEqual(mock_dl.call_args.args[-1],
+                         {"musicbrainz_trackid": "rec-1", "musicbrainz_releasegroupid": "rg-1"})
+
+
+class TestMbidIndex(unittest.TestCase):
+    """The on-disk id index: built from file tags, cached by mtime/size, refreshed per cycle."""
+
+    def setUp(self):
+        import tempfile
+        import plex_utils
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = os.path.join(self.tmp.name, "music")
+        os.makedirs(os.path.join(self.root, "PL", "Artist", "Album"))
+        os.makedirs(os.path.join(self.root, "_quarantine"))
+        self.a = os.path.join(self.root, "PL", "Artist", "Album", "Artist - A.flac")
+        self.b = os.path.join(self.root, "PL", "Artist", "Album", "Artist - B.mp3")
+        self.q = os.path.join(self.root, "_quarantine", "Artist - Q.flac")
+        for f in (self.a, self.b, self.q):
+            with open(f, "wb") as fh:
+                fh.write(b"x")
+        self.index_file = os.path.join(self.tmp.name, "mbid_index.json")
+        self._patch = patch.object(plex_utils, "MBID_INDEX_FILE", self.index_file)
+        self._patch.start()
+        plex_utils._mbid_index, plex_utils._mbid_to_path, plex_utils._mbid_index_root = {}, {}, None
+
+    def tearDown(self):
+        import plex_utils
+        self._patch.stop()
+        plex_utils._mbid_index, plex_utils._mbid_to_path, plex_utils._mbid_index_root = {}, {}, None
+        self.tmp.cleanup()
+
+    def test_index_reads_tags_once_then_uses_cache(self):
+        import json
+        import plex_utils
+        tags = {self.a: "rec-a", self.b: "", self.q: "rec-q"}
+        with patch("plex_utils._read_file_mbid", side_effect=lambda p: tags[p]) as mock_read:
+            plex_utils.load_mbid_index(self.root)
+            self.assertEqual(mock_read.call_count, 2)  # _quarantine is skipped
+            self.assertEqual(plex_utils.find_by_mbid("rec-a"), self.a)
+            self.assertIsNone(plex_utils.find_by_mbid("rec-q"))
+            self.assertEqual(plex_utils.local_mbid_set(), {"rec-a"})
+            self.assertTrue(os.path.exists(self.index_file))
+            self.assertEqual(set(json.load(open(self.index_file))["files"]),
+                             {os.path.relpath(self.a, self.root), os.path.relpath(self.b, self.root)})
+
+            # Fresh process: same files, nothing re-read.
+            plex_utils._mbid_index, plex_utils._mbid_to_path, plex_utils._mbid_index_root = {}, {}, None
+            plex_utils.load_mbid_index(self.root)
+            self.assertEqual(mock_read.call_count, 2)
+            self.assertEqual(plex_utils.find_by_mbid("rec-a"), self.a)
+
+            # A deleted file drops out of the index.
+            os.remove(self.a)
+            plex_utils.load_mbid_index(self.root)
+            self.assertIsNone(plex_utils.find_by_mbid("rec-a"))
+
+    def test_register_file_mbid_makes_new_download_findable(self):
+        import plex_utils
+        with patch("plex_utils._read_file_mbid", return_value=""):
+            plex_utils.load_mbid_index(self.root)
+        plex_utils.register_file_mbid(self.b, "rec-b")
+        self.assertEqual(plex_utils.find_by_mbid("rec-b"), self.b)
+
+    def test_track_mb_ids_drops_empty_values(self):
+        from plex_utils import track_mb_ids
+        self.assertEqual(track_mb_ids({"mbid": "r", "artist_mbid": "", "release_mbid": None}),
+                         {"musicbrainz_trackid": "r"})
+        self.assertEqual(track_mb_ids({"title": "no ids"}), {})
 
 
 class TestEnsureLocalFilesDedup(unittest.TestCase):
@@ -279,6 +416,24 @@ class TestWriteAudioMetadata(unittest.TestCase):
 
         self.assertFalse(result)
 
+    @patch("plex_utils.register_file_mbid")
+    @patch("plex_utils.mutagen.File")
+    def test_writes_musicbrainz_ids(self, mock_mutagen_file, mock_register):
+        from plex_utils import write_audio_metadata
+
+        fake_audio = self._FakeAudio()
+        mock_mutagen_file.return_value = fake_audio
+
+        ids = {"musicbrainz_trackid": "rec-1", "musicbrainz_artistid": "art-1", "musicbrainz_releasegroupid": "rg-1"}
+        result = write_audio_metadata("/tmp/x.flac", "Artist", "Track", "Album", ids)
+
+        self.assertTrue(result)
+        self.assertEqual(fake_audio["musicbrainz_trackid"], "rec-1")
+        self.assertEqual(fake_audio["musicbrainz_artistid"], "art-1")
+        self.assertEqual(fake_audio["musicbrainz_releasegroupid"], "rg-1")
+        self.assertNotIn("musicbrainz_albumid", fake_audio)
+        mock_register.assert_called_once_with("/tmp/x.flac", "rec-1")
+
     @patch("plex_utils.mutagen.File")
     def test_normalizes_single_album_and_clears_junk_tags(self, mock_mutagen_file):
         from plex_utils import write_audio_metadata
@@ -396,6 +551,61 @@ class TestDownloadValidation(unittest.TestCase):
             self.assertFalse(os.path.exists(f))
 
 
+class TestLooksLive(unittest.TestCase):
+    """M16: concert uploads are recognised from their titles; songs with 'live' in the name are not."""
+
+    LIVE = [
+        "Metallica: Orion (Turin, Italy - February 10, 2018)",
+        "Queen - Bohemian Rhapsody (Live at Wembley 1986)",
+        "Slayer - Raining Blood live in Tokyo",
+        "Anthrax - Indians @ Wacken 2019",
+        "Tool - Schism 4/20/2011 Oakland",
+        "Metallica - One [Rock Am Ring Festival]",
+        "Nirvana - About A Girl (Unplugged)",
+    ]
+    STUDIO = [
+        "Metallica - Orion (Remastered)",
+        "Metallica - Master of Puppets (2017 Remaster)",
+        "Guns N' Roses - November Rain (Official Music Video)",
+        "Black Sabbath - Snowblind (Official Video) [4K]",
+        "Rammstein - Deutschland (Official Video, 2019)",
+    ]
+
+    def test_live_titles(self):
+        from plex_utils import looks_live
+        for t in self.LIVE:
+            self.assertTrue(looks_live(t, "Some Song"), t)
+
+    def test_studio_titles(self):
+        from plex_utils import looks_live
+        for t in self.STUDIO:
+            self.assertFalse(looks_live(t, "Some Song"), t)
+
+    def test_track_that_is_itself_live_is_fine(self):
+        from plex_utils import looks_live
+        self.assertFalse(looks_live("AC/DC - Live Wire (Official Audio)", "Live Wire"))
+        self.assertFalse(looks_live("Beatles - Magical Mystery Tour", "Magical Mystery Tour"))
+
+    def test_best_candidate_skips_live_upload(self):
+        from plex_utils import _best_youtube_candidate
+        candidates = [("live", "Metallica: Orion (Turin, Italy - February 10, 2018)"),
+                      ("studio", "Metallica - Orion (Remastered)")]
+        key, title, score = _best_youtube_candidate(candidates, "Metallica", "Orion")
+        self.assertEqual(key, "studio")
+        self.assertGreaterEqual(score, 0.7)
+        key, _, _ = _best_youtube_candidate(candidates[:1], "Metallica", "Orion")
+        self.assertIsNone(key)
+
+    @patch("plex_utils._read_embedded_artist_title",
+           return_value=("Metallica", "Metallica: Orion (Turin, Italy - February 10, 2018)"))
+    @patch("plex_utils._audio_duration", return_value=500.0)
+    def test_download_invalid_when_embedded_title_is_live(self, _dur, _read):
+        from plex_utils import _download_is_valid
+        ok, reason = _download_is_valid("/tmp/x.flac", "Metallica", "Orion", 507.0)
+        self.assertFalse(ok)
+        self.assertIn("live recording", reason)
+
+
 class TestStripTrackPrefix(unittest.TestCase):
 
     def test_strips_disc_track_prefix(self):
@@ -475,6 +685,29 @@ class TestSanitizerParity(unittest.TestCase):
         self.assertEqual(set(plex_utils.STRIP_WORDS), set(san.STRIP_WORDS))
         self.assertEqual(set(plex_utils.SINGLE_ALIASES), set(san.SINGLE_ALIASES))
         self.assertEqual(set(plex_utils.YOUTUBE_JUNK_TAGS), set(san.YOUTUBE_JUNK_TAGS))
+        self.assertEqual(plex_utils.LIVE_MARKERS, san.LIVE_MARKERS)
+
+    def test_looks_live_matches(self):
+        import plex_utils
+
+        san = self._sanitizer()
+        for t in TestLooksLive.LIVE + TestLooksLive.STUDIO:
+            self.assertEqual(plex_utils.looks_live(t, "Some Song"), san.looks_live(t, "Some Song"), t)
+
+    def test_sanitizer_flags_live_recording_without_asking_musicbrainz(self):
+        san = self._sanitizer()
+        tags = {"title": ["Metallica: Orion (Turin, Italy - February 10, 2018)"], "artist": ["Metallica"],
+                "album": ["Master Of Puppets (Remastered)"], "purl": ["https://www.youtube.com/watch?v=x"]}
+        stats = {"applied": 0, "preview": 0, "skipped": 0, "flagged": 0, "unreadable": 0, "errors": 0, "mb_failed": 0}
+        with patch.object(san, "read_tags", return_value=tags), \
+             patch.object(san, "canonical_metadata", side_effect=AssertionError("MusicBrainz must not be asked")), \
+             patch.object(san, "write_tags", side_effect=AssertionError("must not retag")), \
+             patch("sys.stdout"):
+            result = san.process_track("/m/Metallica/Master Of Puppets (Remastered)/Metallica - Orion.flac",
+                                       "/m", "artist_album", True, True, stats)
+        self.assertIsNone(result)
+        self.assertEqual(stats["flagged"], 1)
+        self.assertEqual(stats["applied"], 0)
 
     def test_sanitize_functions_match(self):
         import plex_utils
@@ -482,6 +715,238 @@ class TestSanitizerParity(unittest.TestCase):
         san = self._sanitizer()
         for name in ("AC/DC", "rain_dead", "Tom & Jerry", "50 Cent", "ABBA gold", 'a#b %c @d! "e":f'):
             self.assertEqual(plex_utils.sanitizeFilename(name), san.sanitize_name(name), name)
+
+    def test_strip_words_match(self):
+        """M6: junk-word stripping is identical, including whole bracketed qualifiers."""
+        import plex_utils
+
+        san = self._sanitizer()
+        cases = {
+            "Vol. 4 (2009 Remastered Version)": "Vol. 4",
+            "Snowblind (Official Video)": "Snowblind",
+            "Paranoid [Deluxe Edition]": "Paranoid",
+            "Bon Jovi - Livin' On A Prayer (Official Video)": "Bon Jovi - Livin' On A Prayer",
+            "Back In Black": "Back In Black",
+        }
+        for text, expected in cases.items():
+            self.assertEqual(plex_utils.strip_words(text), expected, text)
+            self.assertEqual(san.strip_words(text), expected, text)
+
+    def test_normalize_album_matches(self):
+        """M9: no real album -> 'Single' in both app and sanitizer."""
+        import plex_utils
+
+        san = self._sanitizer()
+        for album in ("", None, "Unknown Album", "[standalone recordings]", "Non-Album Tracks", "Back In Black "):
+            self.assertEqual(plex_utils.normalize_album(album), san.normalize_album(album), repr(album))
+        self.assertEqual(san.normalize_album(""), "Single")
+
+    def test_build_new_path_never_unknown_album(self):
+        """M9: the sanitizer puts album-less tracks under Artist/Single/, never 'Unknown Album' or no folder."""
+        san = self._sanitizer()
+        for album in ("", None, "Unknown Album"):
+            path = san.build_new_path("/m/PL", "artist_album", "AC/DC", "Back In Black", album, ".flac")
+            self.assertEqual(path, "/m/PL/ACDC/Single/ACDC - Back In Black.flac", repr(album))
+        self.assertEqual(san.choose_album([], "", "a", "t"), ("Single", "single"))
+
+
+class TestMusicBrainzLookupResilience(unittest.TestCase):
+    """503 "busy" answers are retried and never cached as "no such recording"."""
+
+    def setUp(self):
+        import listenbrainz_utils as lb
+        self.lb = lb
+        lb._mb_cache.clear()
+        lb._mb_consecutive_failures = 0
+        lb._mb_down_until = 0.0
+        lb._mb_last_request = 0.0
+        lb.reset_mb_stats()
+
+    tearDown = setUp
+
+    @staticmethod
+    def _resp(status, body=None, headers=None):
+        r = MagicMock()
+        r.status_code = status
+        r.headers = headers or {}
+        r.json.return_value = body or {}
+        return r
+
+    @patch("listenbrainz_utils.time.sleep")
+    def test_busy_then_hit_is_retried_with_retry_after(self, mock_sleep):
+        with patch.object(self.lb._session, "get", side_effect=[
+            self._resp(503, headers={"Retry-After": "3"}),
+            self._resp(200, {"recordings": [{"id": "rec-1"}]}),
+        ]) as mock_get:
+            self.assertEqual(self.lb._lookup_mbid("Black Sabbath", "Snowblind"), "rec-1")
+        self.assertEqual(mock_get.call_count, 2)
+        self.assertIn(3, [c.args[0] for c in mock_sleep.call_args_list])
+        self.assertEqual(self.lb._mb_cache, {("black sabbath", "snowblind"): "rec-1"})
+
+    @patch("listenbrainz_utils.time.sleep")
+    def test_unreachable_is_not_cached_and_is_counted(self, _sleep):
+        with patch.object(self.lb._session, "get", return_value=self._resp(503)) as mock_get:
+            self.assertIsNone(self.lb._lookup_mbid("A", "T"))
+        self.assertEqual(mock_get.call_count, self.lb.MB_MAX_ATTEMPTS)
+        self.assertEqual(self.lb._mb_cache, {})
+        self.assertEqual(self.lb.mb_stats["unreachable"], 1)
+
+    @patch("listenbrainz_utils.time.sleep")
+    def test_genuine_miss_is_cached_after_both_searches(self, _sleep):
+        with patch.object(self.lb._session, "get", return_value=self._resp(200, {"recordings": []})) as mock_get:
+            self.assertEqual(self.lb._lookup_mbid("A", "T"), "")
+        self.assertEqual(mock_get.call_count, 2)  # strict + loose query
+        self.assertEqual(self.lb._mb_cache, {("a", "t"): ""})
+
+    @patch("listenbrainz_utils.time.sleep")
+    def test_circuit_breaker_pauses_lookups(self, _sleep):
+        with patch.object(self.lb._session, "get", return_value=self._resp(503)) as mock_get:
+            for _ in range(self.lb.MB_TRIP_AFTER):
+                self.lb._mb_search("q")
+            tripped_calls = mock_get.call_count
+            self.assertIsNone(self.lb._mb_search("q"))
+        self.assertEqual(mock_get.call_count, tripped_calls)  # no network while paused
+        self.assertGreater(self.lb._mb_down_until, 0)
+
+    @staticmethod
+    def _rec(mbid, title, artist):
+        return {"id": mbid, "title": title, "artist-credit": [{"name": artist, "artist": {"name": artist}}]}
+
+    @patch("listenbrainz_utils.time.sleep")
+    def test_loose_fallback_rejects_other_songs_and_covers(self, _sleep):
+        strict_empty = self._resp(200, {"recordings": []})
+        loose = self._resp(200, {"recordings": [
+            self._rec("cover", "Snowblind", "Some Tribute Band"),
+            self._rec("other", "Snowblind Friend", "Black Sabbath"),
+        ]})
+        with patch.object(self.lb._session, "get", side_effect=[strict_empty, loose]):
+            self.assertEqual(self.lb._lookup_mbid("Black Sabbath", "Snowblind"), "")
+
+    @patch("listenbrainz_utils.time.sleep")
+    def test_loose_fallback_accepts_exact_song_ignoring_qualifiers(self, _sleep):
+        strict_empty = self._resp(200, {"recordings": []})
+        loose = self._resp(200, {"recordings": [
+            self._rec("cover", "Snowblind", "Some Tribute Band"),
+            self._rec("real", "Snowblind (2009 Remaster)", "Black Sabbath"),
+        ]})
+        with patch.object(self.lb._session, "get", side_effect=[strict_empty, loose]):
+            self.assertEqual(self.lb._lookup_mbid("Black Sabbath", "Snowblind"), "real")
+
+    @patch("listenbrainz_utils.time.sleep")
+    def test_strict_search_prefers_exact_title_over_first_hit(self, _sleep):
+        strict = self._resp(200, {"recordings": [
+            self._rec("other", "Snowblind Friend", "Black Sabbath"),
+            self._rec("real", "Snowblind", "Black Sabbath"),
+        ]})
+        with patch.object(self.lb._session, "get", return_value=strict) as mock_get:
+            self.assertEqual(self.lb._lookup_mbid("Black Sabbath", "Snowblind"), "real")
+        self.assertEqual(mock_get.call_count, 1)
+
+    def test_cache_file_keeps_only_hits(self):
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "mb_cache.json")
+            with open(path, "w") as fh:
+                json.dump({"a\x1fhit": "rec-1", "a\x1fpoisoned-by-503": ""}, fh)
+            self.lb._load_mb_cache(path)
+            self.assertEqual(self.lb._mb_cache, {("a", "hit"): "rec-1"})
+            self.lb._mb_cache[("a", "miss")] = ""
+            self.lb._save_mb_cache(path)
+            self.assertEqual(json.load(open(path)), {"a\x1fhit": "rec-1"})
+
+    @patch("listenbrainz_utils._lb_post")
+    def test_unreachable_tracks_are_not_reported_as_unmatched(self, mock_post):
+        from listenbrainz_utils import add_tracks_to_lb_playlist
+        answers = {"ok": "rec-ok", "miss": "", "down": None}
+        unmatched = []
+        with patch("listenbrainz_utils._lookup_mbid", side_effect=lambda a, t: answers[t]):
+            matched, skipped = add_tracks_to_lb_playlist("pl", "tok", [
+                {"artist": "A", "title": "ok"}, {"artist": "A", "title": "miss"}, {"artist": "A", "title": "down"}])
+        self.assertEqual((matched, skipped), (1, 2))
+        self.assertEqual(unmatched, [])
+        mock_post.assert_called_once()
+        with patch("listenbrainz_utils._lookup_mbid", side_effect=lambda a, t: answers[t]):
+            add_tracks_to_lb_playlist("pl", "tok", [{"artist": "A", "title": "miss"}, {"artist": "A", "title": "down"}],
+                                      unmatched_out=unmatched)
+        self.assertEqual(unmatched, [{"artist": "A", "title": "miss"}])
+
+
+class TestPlaylistSyncRectify(unittest.TestCase):
+    """sync_playlists_to_lb: file-tag ids first, remove_extra makes Plex the source of truth, dry_run only reports."""
+
+    PLEX = [{"title": "Metal", "items": [
+        {"title": "Snowblind", "artist": "Black Sabbath", "mbid": "rec-snow"},     # in LB already
+        {"title": "Orion", "artist": "Metallica", "mbid": "rec-orion"},            # missing from LB
+        {"title": "Untagged", "artist": "Someone", "mbid": ""},                    # resolved by name
+        {"title": "Joey Risdon - The Show Never Ends", "artist": "HRco045", "mbid": ""},  # uploader as artist: unidentified
+    ]}]
+    LB = [
+        {"title": "Snowblind", "creator": "Black Sabbath", "mbid": "rec-snow", "index": 0, "album": "", "duration": None},
+        {"title": "Snowblind", "creator": "Tribute Band", "mbid": "rec-cover", "index": 1, "album": "", "duration": None},
+        {"title": "Untagged", "creator": "Someone", "mbid": "rec-untagged", "index": 2, "album": "", "duration": None},
+        {"title": "Gone From Plex", "creator": "X", "mbid": "rec-gone", "index": 3, "album": "", "duration": None},
+        {"title": "The Show Never Ends", "creator": "Joey Risdon", "mbid": "rec-show", "index": 4, "album": "", "duration": None},
+    ]
+
+    def _run(self, **kwargs):
+        import listenbrainz_utils as lb
+        lb._mb_cache.clear()
+        with patch("listenbrainz_utils._load_plex_playlists", return_value=[dict(p, items=[dict(i) for i in p["items"]]) for p in self.PLEX]), \
+             patch("listenbrainz_utils._load_json_playlists", return_value=[]), \
+             patch("listenbrainz_utils.get_lb_playlists", return_value=[{"title": "Metal", "mbid": "pl-1"}]), \
+             patch("listenbrainz_utils.get_lb_playlist_tracks", return_value=[dict(t) for t in self.LB]) as get_tracks, \
+             patch("listenbrainz_utils._lookup_mbid", side_effect=lambda a, t: {"Untagged": "rec-untagged"}.get(t, "")) as lookup, \
+             patch("listenbrainz_utils.add_tracks_to_lb_playlist", return_value=(1, 0)) as add, \
+             patch("listenbrainz_utils.remove_track_from_lb_playlist") as remove, \
+             patch("listenbrainz_utils.time.sleep"):
+            summary = lb.sync_playlists_to_lb(MagicMock(), "", "tok", "user", **kwargs)
+        return summary, add, remove, lookup, get_tracks
+
+    def test_additive_default_never_removes(self):
+        summary, add, remove, lookup, _ = self._run()
+        add.assert_called_once()
+        self.assertEqual([t["title"] for t in add.call_args.args[2]], ["Orion", "Joey Risdon - The Show Never Ends"])
+        remove.assert_not_called()
+        self.assertEqual(lookup.call_count, 2)  # only the two tracks without a file tag needed a name lookup
+        self.assertEqual((summary["added"], summary["removed"], summary["unidentified"]), (1, 0, 1))
+
+    def test_remove_extra_drops_cover_and_gone_tracks_highest_index_first(self):
+        summary, add, remove, _, get_tracks = self._run(remove_extra=True)
+        get_tracks.assert_called_once_with("pl-1", "tok", fetch_metadata=True)
+        # index 4 (Joey Risdon) is kept: it is probably the unidentified 'HRco045 - Joey Risdon - ...' Plex file
+        self.assertEqual([c.args[2] for c in remove.call_args_list], [3, 1])
+        add.assert_called_once()
+        self.assertEqual((summary["added"], summary["removed"]), (1, 2))
+
+    def test_dry_run_changes_nothing(self):
+        summary, add, remove, _, _ = self._run(remove_extra=True, dry_run=True)
+        add.assert_not_called()
+        remove.assert_not_called()
+        self.assertEqual((summary["added"], summary["removed"], summary["updated"]), (1, 2, 1))
+
+    def test_only_filters_playlists(self):
+        summary, add, _, _, _ = self._run(only={"Other"})
+        add.assert_not_called()
+        self.assertEqual(summary["updated"], 0)
+
+    def test_merge_takes_file_id_over_json_entry(self):
+        from listenbrainz_utils import _merge_playlists
+        merged = _merge_playlists([{"title": "P", "items": [{"title": "T", "artist": "A"}]}],
+                                  [{"title": "P", "items": [{"title": "T", "artist": "A", "mbid": "rec-1"}]}])
+        self.assertEqual(merged, [{"title": "P", "items": [{"title": "T", "artist": "A", "mbid": "rec-1"}]}])
+
+    def test_plex_paths_are_mapped_and_tags_read(self):
+        import listenbrainz_utils as lb
+        track = MagicMock(type="track", title="Orion", grandparentTitle="Metallica")
+        track.media = [MagicMock(parts=[MagicMock(file="/Volume3/Archive/Music/Metal/Metallica/MOP/Metallica - Orion.flac")])]
+        pl = MagicMock(title="Metal"); pl.items.return_value = [track]
+        plex = MagicMock(); plex.playlists.return_value = [pl]
+        with patch("plex_utils._read_file_mbid", return_value="rec-orion") as read, \
+             patch("listenbrainz_utils.os.path.isfile", return_value=True):
+            out = lb._load_plex_playlists(plex, "/music", "/Volume3/Archive/Music")
+        read.assert_called_once_with("/music/Metal/Metallica/MOP/Metallica - Orion.flac")
+        self.assertEqual(out, [{"title": "Metal", "items": [{"title": "Orion", "artist": "Metallica", "mbid": "rec-orion"}]}])
 
 
 class TestListenBrainzReplacements(unittest.TestCase):
@@ -541,12 +1006,15 @@ class TestListenBrainzReplacements(unittest.TestCase):
             playlist("old", "weekly-exploration", "2026-11-30"),
             playlist("new", "weekly-exploration", "2026-12-07"),
         ]}
-        mock_tracks.return_value = [{"title": "T", "creator": "A", "album": "Al", "duration": 10.0}]
+        mock_tracks.return_value = [{"title": "T", "creator": "A", "album": "Al", "duration": 10.0,
+                                     "mbid": "rec-1", "artist_mbid": "art-1", "release_mbid": "rel-1"}]
 
         result = generate_lb_discover_weekly("user", "token")
 
         mock_tracks.assert_called_once_with("new", "token", fetch_metadata=True)
-        self.assertEqual(result, [{"title": "T", "artist": "A", "album": "Al", "duration": 10.0}])
+        # The MusicBrainz ids travel with the track so the download gets tagged with them.
+        self.assertEqual(result, [{"title": "T", "artist": "A", "album": "Al", "duration": 10.0,
+                                   "mbid": "rec-1", "artist_mbid": "art-1", "release_mbid": "rel-1"}])
 
     @patch("listenbrainz_utils.save_sync_state")
     @patch("listenbrainz_utils.load_sync_state")
