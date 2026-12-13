@@ -37,8 +37,10 @@ A Plex track whose title or file name says it is a concert recording ("Orion
 (Turin, Italy - February 10, 2018)", "One - Live at Wembley") is put on
 ListenBrainz as the studio recording of that song, found afresh on MusicBrainz
 (an older cached concert id is replaced), and its local file is then deleted
-so the app downloads the studio track on its next cycle. When no studio
-recording is found the track is left alone. --keep-live keeps the files.
+so the app downloads the studio track on its next cycle. The file is deleted
+through Plex (like the app's 1-star cleanup), so this works from any machine
+that reaches the Plex server; reading the ids still needs the files. When no
+studio recording is found the track is left alone. --keep-live keeps the files.
 """
 
 import argparse
@@ -52,7 +54,7 @@ sys.path.insert(0, os.path.join(REPO_ROOT, "src"))
 from plexapi.server import PlexServer  # noqa: E402
 
 from listenbrainz_utils import sync_playlists_to_lb  # noqa: E402
-from plex_utils import trigger_plex_scan  # noqa: E402
+from plex_utils import scan_plex_folders  # noqa: E402
 
 
 def main():
@@ -85,6 +87,10 @@ def main():
     plex_music_path = os.environ.get("PLEX_MUSIC_PATH", "")
     if not music_path:
         logging.warning("MUSIC_PATH not set: MusicBrainz ids are looked up by name instead of read from the files")
+    elif not os.path.isdir(music_path):
+        logging.warning(f"MUSIC_PATH '{music_path}' is not a folder on this machine: no file tag can be read, ids are "
+                        "looked up by name and nothing is removed from ListenBrainz. Mount the music share here and "
+                        "point MUSIC_PATH at the mount (PLEX_MUSIC_PATH stays the path Plex sees, e.g. /music).")
 
     plex = PlexServer(plex_url, plex_token, timeout=30)
     summary = sync_playlists_to_lb(
@@ -100,8 +106,8 @@ def main():
           + (f", {summary['live_replaced']} live recording(s) replaced by the studio track" if summary.get("live_replaced") else "")
           + (f", {summary['live_deleted']} live file(s) deleted" if summary.get("live_deleted") else "")
           + (f", {summary['unreachable']} skipped (MusicBrainz unreachable)" if summary.get("unreachable") else ""))
-    if summary.get("live_deleted") and not args.dry_run:
-        trigger_plex_scan(plex, music_path)
+    if summary.get("scan_folders") and not args.dry_run:
+        scan_plex_folders(plex, summary["scan_folders"], music_path)  # only files deleted from disk need a scan
     return 1 if summary["errors"] else 0
 
 

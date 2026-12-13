@@ -569,11 +569,23 @@ def trigger_plex_scan(plex, music_path: str) -> None:
         return
     plex_root = (os.environ.get("PLEX_MUSIC_PATH") or music_path).rstrip("/")
     folders = [os.path.join(plex_root, sanitizeFolderName(p)).rstrip("/") for p in playlists]
-    wanted = [n.strip() for n in (os.environ.get("PLEX_SCAN_LIBRARIES") or "").split(",") if n.strip()]
+    scan_plex_folders(plex, folders, music_path)
 
+
+def scan_plex_folders(plex, folders: list, music_path: str = "") -> list:
+    """
+    Ask Plex to scan these folders, given as Plex sees them (e.g. '/music/Metal').
+    A library located at or inside a folder is scanned in full, a library that
+    contains it is scanned for that folder only. PLEX_SCAN_LIBRARIES names
+    libraries to scan in full instead. Returns what was scanned.
+    """
+    folders = [f.rstrip("/") for f in folders if f]
+    wanted = [n.strip() for n in (os.environ.get("PLEX_SCAN_LIBRARIES") or "").split(",") if n.strip()]
+    scanned = []
+    if not folders and not wanted:
+        return scanned
     try:
         sections = [s for s in plex.library.sections() if s.type == "artist"]
-        scanned = []
         if wanted:
             for section in sections:
                 if section.title in wanted:
@@ -604,12 +616,13 @@ def trigger_plex_scan(plex, music_path: str) -> None:
         else:
             known = "; ".join(f"'{s.title}': {', '.join(s.locations)}" for s in sections) or "none"
             logging.warning(
-                f"[PLEX] No music library has a folder under '{plex_root}', so Plex was not told about the new files. "
-                f"Plex music libraries are at: {known}. Set PLEX_MUSIC_PATH to the folder among these that holds "
-                f"the music in MUSIC_PATH ('{music_path}'), or PLEX_SCAN_LIBRARIES to library name(s) to scan in full."
+                f"[PLEX] No music library has a folder under {', '.join(folders)}, so Plex was not told about the "
+                f"changed files. Plex music libraries are at: {known}. Set PLEX_MUSIC_PATH to the folder among these "
+                f"that holds the music in MUSIC_PATH ('{music_path}'), or PLEX_SCAN_LIBRARIES to library name(s) to scan in full."
             )
     except Exception as exc:
         logging.warning(f"[PLEX] Could not trigger library scan: {exc}")
+    return scanned
 
 
 def track_in_plex_library(plex, artist: str, title: str) -> bool:

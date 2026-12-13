@@ -434,27 +434,51 @@ def _substitute_live(tracks: list) -> Tuple[list, list, list]:
     return out, replaced, unresolved
 
 
-def _delete_live_files(replaced: list, music_path: str, plex_music_path: str, dry_run: bool) -> int:
-    """Delete the local files of replaced live tracks, so the app downloads the studio recording."""
+def _delete_live_files(replaced: list, music_path: str, plex_music_path: str, dry_run: bool,
+                       plex=None) -> Tuple[int, list]:
+    """
+    Delete the files of replaced live tracks, so the app downloads the studio
+    recording. Through Plex first (it removes the file and its own entry, and
+    works from any machine that reaches the server, like the app's 1-star
+    cleanup); from the filesystem when Plex cannot, which then needs a Plex
+    scan. Returns (deleted count, Plex-side folders that need a scan).
+    """
     deleted = 0
+    scan_folders = []
     for t in replaced:
+        label = f"'{t.get('artist')} - {t.get('live_title')}'"
         plex_file = t.get("file") or ""
         path = _local_path(plex_file, music_path, plex_music_path)
-        if not path or not os.path.isfile(path):
-            logging.warning(f"[LB] Cannot delete live file for '{t.get('artist')} - {t.get('live_title')}': "
-                            f"'{plex_file or '(no file known)'}' is not reachable from here (set MUSIC_PATH/PLEX_MUSIC_PATH)")
+        local_ok = bool(path) and os.path.isfile(path)
+        via_plex = plex is not None and t.get("rating_key") is not None
+        if not via_plex and not local_ok:
+            logging.warning(f"[LB] Cannot delete live file for {label}: Plex gave no id for it and "
+                            f"'{plex_file or '(no file known)'}' is not reachable from here")
             continue
         if dry_run:
-            logging.info(f"[LB][DRY-RUN] Would delete live file '{path}'")
+            logging.info(f"[LB][DRY-RUN] Would delete live file {label} ({plex_file}) "
+                         + ("through Plex" if via_plex else "from disk"))
             deleted += 1
             continue
+        if via_plex:
+            try:
+                plex.fetchItem(t["rating_key"]).delete()
+                deleted += 1
+                logging.info(f"[LB] Deleted live file {label} through Plex ({plex_file})")
+                continue
+            except Exception as exc:
+                logging.warning(f"[LB] Plex could not delete {label}: {exc}"
+                                + (" - deleting from disk instead" if local_ok else ""))
+                if not local_ok:
+                    continue
         try:
             os.remove(path)
             deleted += 1
+            scan_folders.append(os.path.dirname(plex_file))
             logging.info(f"[LB] Deleted live file '{path}'")
         except OSError as exc:
             logging.warning(f"[LB] Could not delete '{path}': {exc}")
-    return deleted
+    return deleted, scan_folders
 
 
 def _words(artist: str, title: str) -> set:
@@ -768,7 +792,8 @@ def _load_plex_playlists(plex, music_path: str = "", plex_music_path: str = "") 
                 tagged += bool(mbid)
                 untagged += not mbid
                 tracks.append({"title": t.title, "artist": getattr(t, "grandparentTitle", None) or "Unknown Artist",
-                               "mbid": mbid, "file": plex_file, "local": local})
+                               "mbid": mbid, "file": plex_file, "local": local,
+                               "rating_key": getattr(t, "ratingKey", None)})
             if tracks:
                 playlists.append({"title": pl.title, "items": tracks})
     except Exception as exc:
@@ -843,6 +868,7 @@ def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: 
 
     created = updated = skipped = errors = added_total = removed_total = unidentified_total = 0
     live_total = deleted_total = 0
+    scan_folders = []
 
     for pl in merged:
         name = pl["title"]
@@ -951,7 +977,9 @@ def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: 
             errors += 1
         finally:
             if delete_live and live_done:
-                deleted_total += _delete_live_files(live_done, music_path, plex_music_path, dry_run)
+                n, folders = _delete_live_files(live_done, music_path, plex_music_path, dry_run, plex)
+                deleted_total += n
+                scan_folders.extend(folders)
 
     logging.info(f"{tag} Sync done - created: {created}, updated: {updated}, unchanged: {skipped}, errors: {errors}, "
                  f"tracks added: {added_total}, removed: {removed_total}"
@@ -964,7 +992,7 @@ def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: 
                         "entries that look like them were kept. Run tools/scripts/sanitize_tracks.py on those files.")
     return {"created": created, "updated": updated, "skipped": skipped, "errors": errors,
             "added": added_total, "removed": removed_total, "unidentified": unidentified_total,
-            "live_replaced": live_total, "live_deleted": deleted_total,
+            "live_replaced": live_total, "live_deleted": deleted_total, "scan_folders": sorted(set(scan_folders)),
             "unreachable": mb_stats["unreachable"]}
 
 

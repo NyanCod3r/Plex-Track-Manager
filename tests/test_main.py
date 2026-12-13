@@ -1008,7 +1008,8 @@ class TestPlaylistSyncRectify(unittest.TestCase):
         read.assert_called_once_with("/music/Metal/Metallica/MOP/Metallica - Orion.flac")
         self.assertEqual(out, [{"title": "Metal", "items": [{"title": "Orion", "artist": "Metallica", "mbid": "rec-orion",
                                                             "file": "/Volume3/Archive/Music/Metal/Metallica/MOP/Metallica - Orion.flac",
-                                                            "local": "/music/Metal/Metallica/MOP/Metallica - Orion.flac"}]}])
+                                                            "local": "/music/Metal/Metallica/MOP/Metallica - Orion.flac",
+                                                            "rating_key": track.ratingKey}]}])
 
 
 class TestListenBrainzReplacements(unittest.TestCase):
@@ -1236,6 +1237,7 @@ class TestLiveRecordingRecovery(unittest.TestCase):
     ]
 
     def test_rectifier_adds_studio_removes_live_entry_and_deletes_file(self):
+        """No Plex id on the track: the file is deleted from disk and its folder reported for a scan."""
         import tempfile
         with tempfile.TemporaryDirectory() as d:
             summary, add, remove, live_file = self._sync(d, self.LB, remove_extra=True, delete_live=True)
@@ -1244,6 +1246,23 @@ class TestLiveRecordingRecovery(unittest.TestCase):
             self.assertEqual([c.args[2] for c in remove.call_args_list], [0])
             self.assertFalse(os.path.exists(live_file))
         self.assertEqual((summary["live_replaced"], summary["live_deleted"], summary["added"], summary["removed"]), (1, 1, 1, 1))
+        self.assertEqual(summary["scan_folders"], ["/music"])
+
+    def test_live_file_is_deleted_through_plex_when_it_has_a_rating_key(self):
+        """Run from a desktop without the files: Plex deletes the file, no scan is needed."""
+        plex = MagicMock()
+        tracks = [{"artist": "Metallica", "live_title": "Orion (Live)", "file": "/music/Metallica - Orion.flac", "rating_key": 42}]
+        deleted, folders = self.lb._delete_live_files(tracks, "/nowhere", "/music", False, plex)
+        plex.fetchItem.assert_called_once_with(42)
+        plex.fetchItem.return_value.delete.assert_called_once_with()
+        self.assertEqual((deleted, folders), (1, []))
+        # Plex refuses and the file is not reachable: nothing deleted, nothing to scan
+        plex.fetchItem.return_value.delete.side_effect = RuntimeError("deletion disabled")
+        self.assertEqual(self.lb._delete_live_files(tracks, "/nowhere", "/music", False, plex), (0, []))
+        # dry run touches nothing
+        plex.reset_mock()
+        self.assertEqual(self.lb._delete_live_files(tracks, "/nowhere", "/music", True, plex), (1, []))
+        plex.fetchItem.assert_not_called()
 
     def test_dry_run_and_keep_live_do_not_delete(self):
         import tempfile
@@ -1262,6 +1281,23 @@ class TestLiveRecordingRecovery(unittest.TestCase):
             summary, _, _, live_file = self._sync(d, lb_tracks, add_result=(0, 0), delete_live=True)
             self.assertTrue(os.path.exists(live_file))
         self.assertEqual(summary["live_deleted"], 0)
+
+
+class TestScanPlexFolders(unittest.TestCase):
+    def test_libraries_matched_against_plex_side_folders(self):
+        import plex_utils
+        metal = MagicMock(type="artist", title="Metal", locations=["/music/Metal"])
+        root = MagicMock(type="artist", title="All", locations=["/music"])
+        other = MagicMock(type="artist", title="Jazz", locations=["/music/Jazz"])
+        plex = MagicMock()
+        plex.library.sections.return_value = [metal, root, other]
+        with patch.dict(os.environ, {"PLEX_SCAN_LIBRARIES": ""}):
+            scanned = plex_utils.scan_plex_folders(plex, ["/music/Metal/Metallica/MOP"])
+        metal.update.assert_called_once_with(path="/music/Metal/Metallica/MOP")
+        root.update.assert_called_once_with(path="/music/Metal/Metallica/MOP")
+        other.update.assert_not_called()
+        self.assertEqual(len(scanned), 2)
+        self.assertEqual(plex_utils.scan_plex_folders(plex, []), [])
 
 
 class TestEnsureMbidTagRefusesLiveFile(unittest.TestCase):
