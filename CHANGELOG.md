@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.12.2](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.12.1...v0.12.2) (2026-12-13)
+
+
+### Bug Fixes
+
+* a title ending in a filler qualifier is looked up as the plain song ([d135b16](https://github.com/NyanCod3r/Plex-Track-Manager/commit/d135b1672c509748a65f4ce1cde2ae99287f3d7e))
+* a title with qualifiers MusicBrainz lacks matches the plain recording when the hit explains them ([c0ae55f](https://github.com/NyanCod3r/Plex-Track-Manager/commit/c0ae55f721a0f0425c0e6b54c7cb5da16f22d74a))
+
 ## [0.12.1](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.12.0...v0.12.1) (2026-12-13)
 
 
