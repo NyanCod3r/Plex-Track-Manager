@@ -45,7 +45,9 @@ jobs:
 
   release:
     needs: test
-    if: "!contains(github.event.head_commit.message, 'test')"
+    # A commit whose message starts with "test" (e.g. "test: ...") builds the :beta image
+    # instead of a release; the word anywhere else in the message must not count.
+    if: "!startsWith(github.event.head_commit.message, 'test')"
     runs-on: ubuntu-latest
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}
@@ -96,7 +98,7 @@ jobs:
 
   beta_release:
     needs: test
-    if: "contains(github.event.head_commit.message, 'test')"
+    if: "startsWith(github.event.head_commit.message, 'test')"
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
