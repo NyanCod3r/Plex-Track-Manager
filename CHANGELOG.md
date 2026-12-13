@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.12.1](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.12.0...v0.12.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* loved tracks use the id in the file; channel names as artists are resolved ([164511e](https://github.com/NyanCod3r/Plex-Track-Manager/commit/164511e35f7c0003e35534bfc67ba3f76e487f74))
+
 ## [0.12.0](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.11.0...v0.12.0) (2026-12-13)
 
 
