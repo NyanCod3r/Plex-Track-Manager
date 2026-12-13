@@ -238,8 +238,13 @@ def _is_this_song(rec: dict, artist: str, title: str) -> bool:
     punctuation and bracketed qualifiers), so a cover or a different song never passes."""
     if _bare(rec.get("title") or "") != _bare(title):
         return False
-    want = _normalize(artist)
-    return any(_normalize(n) == want for n in _credit_names(rec))
+    want = _artist_key(artist)
+    return any(_artist_key(n) == want for n in _credit_names(rec))
+
+
+def _artist_key(name: str) -> str:
+    """Artist names compared without a leading article: 'Rolling Stones' is 'The Rolling Stones'."""
+    return _normalize(re.sub(r"^\s*the\s+", "", str(name or ""), flags=re.IGNORECASE))
 
 
 def _is_live_recording(rec: dict, asked_title: str = "") -> bool:

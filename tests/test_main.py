@@ -696,6 +696,71 @@ class TestSanitizerParity(unittest.TestCase):
         for q in ("Pigs", "Spanish Version", "feat. Mellow Man Ace", "Club Mix", "Original Mix", "Explicit"):
             self.assertEqual(listenbrainz_utils.qualifier_explained(q, rec), san.qualifier_explained(q, rec), q)
 
+    def test_track_number_is_never_an_artist(self):
+        """'26 - Out Of Time.flac' from a ripped album: the artist comes from the tags, never the number."""
+        san = self._sanitizer()
+        for n in ("26", "01", "A1", "1-02", "2-10"):
+            self.assertTrue(san.is_track_number(n), n)
+        for n in ("Rolling Stones", "Benji303", "2Pac", "311", "207", "U2"):
+            self.assertFalse(san.is_track_number(n), n)
+        self.assertEqual(san.derive_query("/m/26 - Out Of Time.flac", {"artist": ["Rolling Stones"], "title": ["Out Of Time"]}),
+                         ("Rolling Stones", "Out Of Time"))
+        self.assertEqual(san.derive_query("/m/26 - Out Of Time.flac", {"albumartist": ["Rolling Stones"]}),
+                         ("Rolling Stones", "Out Of Time"))
+        self.assertEqual(san.derive_query("/m/26 - Out Of Time.flac", {}), ("", "Out Of Time"))
+        self.assertEqual(san.derive_query("/m/207 - Gipsy Dub.mp3", {"artist": ["207"], "title": ["Gipsy Dub"]}), ("207", "Gipsy Dub"))
+        # No artist at all: the file is skipped, never tagged or moved.
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "P", "26 - Out Of Time.flac")
+            os.makedirs(os.path.dirname(path))
+            open(path, "wb").close()
+            stats = {"skipped": 0, "unreadable": 0, "mb_failed": 0, "mb_failed_run": 0}
+            with patch.object(san, "read_tags", return_value={"title": ["Out Of Time"]}), \
+                 patch.object(san, "canonical_metadata", return_value=None), \
+                 patch.object(san, "write_tags", side_effect=AssertionError("must not write")), \
+                 patch.object(san, "move_file", side_effect=AssertionError("must not move")):
+                san.process_track(path, root, "artist_album", True, True, stats)
+            self.assertEqual(stats["skipped"], 1)
+
+    def test_artist_compared_without_leading_the(self):
+        san = self._sanitizer()
+        import listenbrainz_utils as lb
+        self.assertEqual(san._artist_key("Rolling Stones"), san._artist_key("The Rolling Stones"))
+        self.assertEqual(lb._artist_key("Rolling Stones"), lb._artist_key("The Rolling Stones"))
+        rec = {"id": "oot", "title": "Out of Time", "artist-credit": [{"name": "The Rolling Stones", "artist": {"name": "The Rolling Stones", "id": "rs"}}],
+               "releases": [{"title": "Aftermath", "release-group": {"title": "Aftermath", "primary-type": "Album", "secondary-types": []}}]}
+        self.assertTrue(lb._is_this_song(rec, "Rolling Stones", "Out Of Time"))
+        san._canonical_cache.clear()
+        with patch.object(san, "_search_recordings", side_effect=[[], [rec]]):
+            result = san.canonical_metadata("Rolling Stones", "Out Of Time", "Greatest Hits")
+        self.assertEqual((result["artist"], result["mbid"]), ("The Rolling Stones", "oot"))
+
+    def test_repair_moves_numbered_tracks_back_with_their_artist(self):
+        import importlib.util
+        path = os.path.join(os.path.dirname(__file__), "..", "tools", "scripts", "repair_numbered_tracks.py")
+        spec = importlib.util.spec_from_file_location("repair_numbered_tracks", path)
+        repair = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(repair)
+        with tempfile.TemporaryDirectory() as root:
+            moved = os.path.join(root, "Lsd", "26", "Greatest Hits", "26 - Out Of Time.flac")
+            os.makedirs(os.path.dirname(moved))
+            open(moved, "wb").close()
+            original = os.path.join(root, "Lsd", "The Rolling Stones", "Rolling Stones - Greatest Hits (2001) [FLAC]", "26 - Out Of Time.flac")
+            tracks = [{"file": "/music/Lsd/The Rolling Stones/Rolling Stones - Greatest Hits (2001) [FLAC]/26 - Out Of Time.flac",
+                       "artist": "The Rolling Stones", "album": "Greatest Hits", "title": "Out Of Time"},
+                      {"file": "/music/Dark.Dubstep/207/Album/207 - Gipsy Dub.mp3", "artist": "207", "album": "A", "title": "Gipsy Dub"}]
+            written = []
+            with patch.object(repair, "plex_tracks", return_value=tracks), \
+                 patch.object(repair.san, "read_tags", return_value={"artist": ["26"], "title": ["Out Of Time"], "album": ["Greatest Hits"]}), \
+                 patch.object(repair.san, "write_tags", side_effect=lambda p, a, t, al, ids=None: written.append((a, t, al)) or True), \
+                 patch.dict(os.environ, {"PLEX_URL": "http://plex", "PLEX_TOKEN": "t"}):
+                repair.main(["--root", root, "--plex-root", "/music"])  # dry run
+                self.assertTrue(os.path.exists(moved) and not os.path.exists(original) and not written)
+                repair.main(["--root", root, "--plex-root", "/music", "--apply"])
+            self.assertTrue(os.path.exists(original))
+            self.assertFalse(os.path.exists(os.path.join(root, "Lsd", "26")))
+            self.assertEqual(written, [("The Rolling Stones", "Out Of Time", "Greatest Hits")])
+
     def test_sanitizer_matches_a_qualified_title_to_the_plain_recording(self):
         san = self._sanitizer()
         san._canonical_cache.clear()

@@ -441,17 +441,32 @@ def already_clean(path, new_path, tags, artist, title, album, mb_ids):
     return True
 
 
+_TRACK_NUMBER_RE = re.compile(r"^(?:[A-Da-d]?\d{1,2}|\d{1,2}[-.]\d{1,2})$")
+
+
+def is_track_number(text):
+    """'26', '01', 'A1', '1-02': a track number from a ripped album, never an artist. '311' and '207' are bands."""
+    return bool(_TRACK_NUMBER_RE.match(str(text or "").strip()))
+
+
 def derive_query(path, tags):
     """
     Return a (artist, title) tuple to feed MusicBrainz.
     The filename is usually already clean ("Artist - Title.ext"), so prefer it;
+    a ripped album's "26 - Out Of Time.flac" is not Artist - Title, there the
+    tags are used (title from the file name when the tags have none);
     otherwise fall back to the tags.
     """
     stem = os.path.splitext(os.path.basename(path))[0]
+    tag_artist = strip_words((tags.get("artist") or [""])[0] or "") or strip_words((tags.get("albumartist") or [""])[0] or "")
+    tag_title = strip_words((tags.get("title") or [""])[0] or "")
     if " - " in stem:
         artist, title = [part.strip() for part in stem.split(" - ", 1)]
+        title = drop_filler_qualifier(strip_words(title.replace("_", " ")))
+        if is_track_number(artist):
+            return tag_artist, drop_filler_qualifier(tag_title) or title
         # "Original" is a junk word, so "Song - Original Mix" came out as "Song - Mix": drop such leftovers.
-        return strip_words(artist.replace("_", " ")), drop_filler_qualifier(strip_words(title.replace("_", " ")))
+        return strip_words(artist.replace("_", " ")), title
 
     artist = strip_words((tags.get("artist") or [""])[0] or "")
     title = strip_words((tags.get("title") or [""])[0] or "")
@@ -685,9 +700,9 @@ def canonical_metadata(artist, title, album_hint=""):
         if loose is None:
             recs = None
         else:
-            t_key, a_key = _folder_key(title), _folder_key(artist)
+            t_key, a_key = _folder_key(title), _artist_key(artist)
             recs = [r for r in loose
-                    if _folder_key(r.get("title") or "") == t_key and _folder_key(_first_artist_name(r)) == a_key]
+                    if _folder_key(r.get("title") or "") == t_key and _artist_key(_first_artist_name(r)) == a_key]
             if recs == []:
                 # "Puercos (Pigs) - Spanish Version" is MusicBrainz's "Puercos": ask for the
                 # title without its qualifiers, accept a hit that explains every dropped one.
@@ -702,7 +717,7 @@ def canonical_metadata(artist, title, album_hint=""):
                             c_key = _folder_key(cand)
                             recs = [r for r in base
                                     if _folder_key(r.get("title") or "") == c_key
-                                    and _folder_key(_first_artist_name(r)) == a_key
+                                    and _artist_key(_first_artist_name(r)) == a_key
                                     and not _is_live_recording(r, cand)
                                     and all(qualifier_explained(q, r) for q in dropped)]
                             if recs:
@@ -716,9 +731,9 @@ def canonical_metadata(artist, title, album_hint=""):
                 if bare:
                     recs = _search_recordings(f'recording:"{title}" AND artist:"{bare}" AND NOT secondarytype:live', limit=100)
                     if recs:
-                        b_key = _folder_key(bare)
+                        b_key = _artist_key(bare)
                         recs = [r for r in recs if _folder_key(r.get("title") or "") == t_key
-                                and _folder_key(_first_artist_name(r)) == b_key]
+                                and _artist_key(_first_artist_name(r)) == b_key]
                 if recs == []:
                     by_title = _search_recordings(f'recording:"{title}" AND NOT secondarytype:live', limit=100)
                     if by_title is None:
@@ -838,6 +853,11 @@ def choose_album(options, current_album, artist, title):
 
 def _folder_key(name):
     return re.sub(r"[^a-z0-9]", "", sanitize_name(name).lower())
+
+
+def _artist_key(name):
+    """Artist names compared without a leading article: 'Rolling Stones' is 'The Rolling Stones'."""
+    return _folder_key(re.sub(r"^\s*the\s+", "", str(name or ""), flags=re.IGNORECASE))
 
 
 def _bare_album(album):
@@ -994,6 +1014,13 @@ def process_track(path, root, structure, apply_changes, auto_yes, stats):
         title = q_title
         options = []
         src = "local (MusicBrainz has no such recording)"
+
+    if not artist or (is_track_number(artist) and not is_track_number(old_artist)):
+        # Never file a track under a number: the artist is unknown, leave the file alone.
+        print(f"\n  {os.path.relpath(path, root)}")
+        print(f"  -> skipped: no artist could be determined ('{artist or '(none)'}' is not one); fix the artist tag")
+        stats["skipped"] += 1
+        return None
 
     base, folder_album = locate(root, path, (artist, q_artist, old_artist))
     raw_album = (tags.get("album") or [""])[0] or folder_album
