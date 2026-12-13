@@ -695,6 +695,23 @@ class TestSanitizerParity(unittest.TestCase):
         for t in TestLooksLive.LIVE + TestLooksLive.STUDIO:
             self.assertEqual(plex_utils.looks_live(t, "Some Song"), san.looks_live(t, "Some Song"), t)
 
+    def test_sanitizer_matches_channel_name_artist_by_title_and_spelling(self):
+        san = self._sanitizer()
+        san._canonical_cache.clear()
+        muddy = {"id": "muddy", "title": "Mannish Boy", "artist-credit": [{"name": "Muddy Waters", "artist": {"name": "Muddy Waters", "id": "art"}}],
+                 "releases": [{"release-group": {"primary-type": "Album", "secondary-types": []}}]}
+        cover = dict(muddy, id="cover", **{"artist-credit": [{"name": "Some Tribute Band", "artist": {"name": "Some Tribute Band"}}]})
+        with patch.object(san, "_search_recordings", side_effect=[[], [], [], [cover, muddy]]) as search:
+            result = san.canonical_metadata("MUDDYWATERSVEVO", "Mannish Boy")
+        self.assertEqual((result["artist"], result["mbid"]), ("Muddy Waters", "muddy"))
+        self.assertEqual([c.args[0] for c in search.call_args_list][2:],
+                         ['recording:"Mannish Boy" AND artist:"MUDDYWATERS" AND NOT secondarytype:live',
+                          'recording:"Mannish Boy" AND NOT secondarytype:live'])
+        import listenbrainz_utils as lb
+        for name in ("MUDDYWATERSVEVO", "Queen Official", "trebusckar", "KEXP", "Dior", "Black Sabbath", "Tom Waits"):
+            self.assertEqual(san._looks_like_channel(name), lb._looks_like_channel(name), name)
+            self.assertEqual(san._channel_artist(name), lb._channel_artist(name), name)
+
     def test_sanitizer_flags_live_recording_without_asking_musicbrainz(self):
         san = self._sanitizer()
         tags = {"title": ["Metallica: Orion (Turin, Italy - February 10, 2018)"], "artist": ["Metallica"],
@@ -860,6 +877,53 @@ class TestMusicBrainzLookupResilience(unittest.TestCase):
     @staticmethod
     def _rec(mbid, title, artist):
         return {"id": mbid, "title": title, "artist-credit": [{"name": artist, "artist": {"name": artist}}]}
+
+    @patch("listenbrainz_utils.time.sleep")
+    def test_channel_name_as_artist_is_matched_by_title_and_spelling(self, _sleep):
+        """'MUDDYWATERSVEVO - Mannish Boy': the YouTube channel stands in for the artist."""
+        empty = self._resp(200, {"recordings": []})
+        by_title = self._resp(200, {"recordings": [
+            self._rec("cover", "Mannish Boy", "Some Tribute Band"),
+            self._rec("muddy", "Mannish Boy", "Muddy Waters"),
+            self._rec("other", "Mannish Boy Blues", "Muddy Waters"),
+        ]})
+        # strict, loose, then "MUDDYWATERS" as the artist (nothing), then the title alone
+        with patch.object(self.lb._session, "get", side_effect=[empty, empty, empty, by_title]) as mock_get:
+            self.assertEqual(self.lb._lookup_mbid("MUDDYWATERSVEVO", "Mannish Boy"), "muddy")
+        queries = [c.kwargs["params"]["query"] for c in mock_get.call_args_list]
+        self.assertEqual(queries[2], 'recording:"Mannish Boy" AND artist:"MUDDYWATERS" AND NOT secondarytype:live')
+        self.assertEqual(queries[3], 'recording:"Mannish Boy" AND NOT secondarytype:live')
+        self.assertEqual(self.lb._mb_cache[("muddywatersvevo", "mannish boy")], "muddy")
+
+    @patch("listenbrainz_utils.time.sleep")
+    def test_channel_suffix_is_stripped_before_the_title_only_search(self, _sleep):
+        """'Queen Official': the covers fill a title-only page, so 'Queen' is tried as the artist first."""
+        self.assertEqual(self.lb._channel_artist("Queen Official"), "Queen")
+        self.assertEqual(self.lb._channel_artist("MUDDYWATERSVEVO"), "MUDDYWATERS")
+        self.assertEqual(self.lb._channel_artist("trebusckar"), "")
+        empty = self._resp(200, {"recordings": []})
+        queen = self._resp(200, {"recordings": [self._rec("queen", "Another One Bites the Dust", "Queen")]})
+        with patch.object(self.lb._session, "get", side_effect=[empty, empty, queen]) as mock_get:
+            self.assertEqual(self.lb._lookup_mbid("Queen Official", "Another One Bites The Dust"), "queen")
+        self.assertEqual(mock_get.call_args.kwargs["params"]["query"],
+                         'recording:"Another One Bites The Dust" AND artist:"Queen" AND NOT secondarytype:live')
+
+    @patch("listenbrainz_utils.time.sleep")
+    def test_channel_fallback_only_for_channel_like_names(self, _sleep):
+        self.assertTrue(self.lb._looks_like_channel("MUDDYWATERSVEVO"))
+        self.assertTrue(self.lb._looks_like_channel("Queen Official"))
+        self.assertTrue(self.lb._looks_like_channel("trebusckar"))
+        for name in ("KEXP", "Dior", "Black Sabbath", "A", "Tom Waits", ""):
+            self.assertFalse(self.lb._looks_like_channel(name), name)
+        empty = self._resp(200, {"recordings": []})
+        # A short channel name such as KEXP never matches an artist by spelling: two searches, as before.
+        with patch.object(self.lb._session, "get", return_value=empty) as mock_get:
+            self.assertEqual(self.lb._lookup_mbid("KEXP", "Old Devils"), "")
+        self.assertEqual(mock_get.call_count, 2)
+        # A long channel name whose title search finds no artist spelled inside it is still a miss.
+        by_title = self._resp(200, {"recordings": [self._rec("x", "Old Devils", "William Elliott Whitmore")]})
+        with patch.object(self.lb._session, "get", side_effect=[empty, empty, by_title]):
+            self.assertEqual(self.lb._lookup_mbid("somechannelname", "Old Devils"), "")
 
     @patch("listenbrainz_utils.time.sleep")
     def test_loose_fallback_rejects_other_songs_and_covers(self, _sleep):
@@ -1508,3 +1572,48 @@ class TestEnsureMbidTagRefusesLiveFile(unittest.TestCase):
         with patch("plex_utils.mutagen.File", return_value=clean):
             self.assertTrue(plex_utils.ensure_mbid_tag("/m/Metallica - Orion.flac", {"musicbrainz_trackid": "rec-orion"}, "Orion"))
         self.assertEqual(clean["musicbrainz_trackid"], "rec-orion")
+
+
+class TestLovedTracksUseFileIds(unittest.TestCase):
+    """4-5 star tracks are loved by the id in their file tags; Plex's names are only a fallback."""
+
+    def setUp(self):
+        import listenbrainz_utils as lb
+        self.lb = lb
+        lb._mb_cache.clear()
+
+    def _track(self, artist, title, rating=10.0):
+        t = MagicMock()
+        t.userRating = rating
+        t.originalTitle = None
+        t.grandparentTitle = artist
+        t.title = title
+        return t
+
+    def test_file_id_wins_over_stale_plex_names(self):
+        section = MagicMock()
+        section.searchTracks.return_value = [self._track("JettKuso", "What REALLY Happened To ZOIDS?"),
+                                             self._track("MUDDYWATERSVEVO", "Mannish Boy"),
+                                             self._track("Ghost", "Gone")]
+        ids = {"What REALLY Happened To ZOIDS?": ("rec-choci", True), "Mannish Boy": ("", True), "Gone": ("", False)}
+        state = {}
+        with patch.object(self.lb, "_track_file_mbid", side_effect=lambda plex, t, *a: ids[t.title] + ("", "")), \
+             patch.object(self.lb, "_lookup_mbid", side_effect=lambda a, t: {"Mannish Boy": "rec-muddy", "Gone": ""}[t]) as look, \
+             patch.object(self.lb, "_lb_post", return_value=MagicMock(ok=True)) as post, \
+             patch.object(self.lb, "_save_tag_cache"):
+            self.lb._sync_loved([section], "tok", state, plex=MagicMock(), music_path="/music")
+        # The sanitized file's id was used as is: no name lookup for the stale Plex title.
+        self.assertEqual([c.args[1] for c in look.call_args_list], ["Mannish Boy", "Gone"])
+        self.assertEqual([c.args[2]["recording_mbid"] for c in post.call_args_list], ["rec-choci", "rec-muddy"])
+        self.assertEqual(sorted(state["lb_loved_hashes"]),
+                         sorted(["jettkuso:what really happened to zoids?", "muddywatersvevo:mannish boy"]))
+
+    def test_without_plex_or_music_path_names_are_used_as_before(self):
+        section = MagicMock()
+        section.searchTracks.return_value = [self._track("Muddy Waters", "Mannish Boy")]
+        with patch.object(self.lb, "_track_file_mbid") as read, \
+             patch.object(self.lb, "_lookup_mbid", return_value="rec-muddy"), \
+             patch.object(self.lb, "_lb_post", return_value=MagicMock(ok=True)) as post:
+            self.lb._sync_loved([section], "tok", {})
+        read.assert_not_called()
+        self.assertEqual(post.call_args.args[2]["recording_mbid"], "rec-muddy")

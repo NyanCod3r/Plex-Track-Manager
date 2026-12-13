@@ -346,8 +346,79 @@ def _lookup_mbid(artist: str, title: str) -> Optional[str]:
         if loose and not mbid:
             logging.debug(f"[MB] Loose search for '{artist} - {title}' only found other songs, treating as no match")
 
+    if not mbid and _looks_like_channel(artist):
+        # "Queen Official - ...", "MUDDYWATERSVEVO - Mannish Boy": the artist
+        # field holds a YouTube channel name. First the name without its
+        # channel suffix as the artist; then the title alone, accepting the
+        # recording whose artist is spelled inside the channel name.
+        bare = _channel_artist(artist)
+        if bare:
+            recs = _mb_search(_strict_query(bare, title))
+            if recs is None:
+                mb_stats["unreachable"] += 1
+                return None
+            mbid = _pick_recording(recs, bare, title, exact_only=True)
+        if not mbid:
+            by_title = _mb_search(f'recording:"{title}" AND NOT secondarytype:live')
+            if by_title is None:
+                mb_stats["unreachable"] += 1
+                return None
+            mbid = _pick_channel_recording(by_title, artist, title)
+        if mbid:
+            logging.debug(f"[MB] '{artist}' read as a channel name: '{title}' matched by title and artist spelling")
+
     _mb_cache[cache_key] = mbid
     return mbid
+
+
+# "Queen Official", "MUDDYWATERSVEVO": a channel word at the end, after a space or glued to at least five letters.
+_CHANNEL_SUFFIX = re.compile(r"(?:\s+|(?<=[A-Za-z0-9]{5}))(?:vevo|official|tv|records|music|channel|topic|hd|hq)\s*$",
+                             re.IGNORECASE)
+
+
+def _looks_like_channel(artist: str) -> bool:
+    """
+    An artist field that may be a YouTube channel name rather than an artist:
+    one long word ("MUDDYWATERSVEVO", "trebusckar") or a channel suffix
+    ("Queen Official"). Short names like "KEXP" or "Dior" are not.
+    """
+    text = str(artist or "").strip()
+    return bool(text) and ((" " not in text and len(_compact(text)) >= 8) or bool(_CHANNEL_SUFFIX.search(text)))
+
+
+def _channel_artist(artist: str) -> str:
+    """'Queen Official' -> 'Queen', 'MUDDYWATERSVEVO' -> 'MUDDYWATERS'; "" when nothing was stripped."""
+    bare = _CHANNEL_SUFFIX.sub("", str(artist or "")).strip(" -_|")
+    return bare if bare and bare != str(artist or "").strip() else ""
+
+
+def _compact(text: str) -> str:
+    """Letters and digits only, lowercase: 'Muddy Waters' -> 'muddywaters'."""
+    return re.sub(r"[^a-z0-9]", "", str(text or "").lower())
+
+
+def _pick_channel_recording(recs: list, channel: str, title: str) -> str:
+    """
+    Among title-only search hits, the best studio recording of exactly this
+    title whose artist name (at least five letters) is spelled inside the
+    channel name: 'muddywaters' in 'muddywatersvevo'. "" when none is.
+    """
+    want = _normalize(title)
+    chan = _compact(channel)
+    found = []
+    for rec in recs:
+        if _normalize(rec.get("title") or "") != want:
+            continue
+        credits = rec.get("artist-credit") or []
+        name = ""
+        if credits and isinstance(credits[0], dict):
+            name = credits[0].get("name") or (credits[0].get("artist") or {}).get("name") or ""
+        key = _compact(name)
+        if len(key) >= 5 and key in chan and not _is_live_recording(rec, title):
+            found.append(rec)
+    if not found:
+        return ""
+    return max(found, key=lambda r: _recording_rank(r, title)).get("id") or ""
 
 
 _LIVE_SEPARATORS = re.compile(r"\s+(?:-|\u2013|\||/)\s+|:\s+")
@@ -873,6 +944,24 @@ def _save_tag_cache(path: str, cache: dict) -> None:
         logging.warning(f"[LB] Could not save the Plex tag cache '{path}': {exc}")
 
 
+def _track_file_mbid(plex, track, music_path: str, plex_music_path: str, tag_cache: dict) -> Tuple[str, bool, str, str]:
+    """
+    The recording id in a Plex track's file tags: read from the file when it
+    is reachable from here, else through the Plex server. Returns
+    (mbid, read ok, local path or "", file as Plex reports it); read ok is
+    False when neither way could open the file (Plex answers 404 for an entry
+    whose file is gone), and "disk" or "plex" is told apart by the local path.
+    """
+    from plex_utils import _read_file_mbid
+    plex_file = _plex_track_file(track)
+    if music_path:
+        path = _local_path(plex_file, music_path, plex_music_path)
+        if path and os.path.isfile(path):
+            return _read_file_mbid(path), True, path, plex_file
+    mbid, read_ok = _read_mbid_via_plex(plex, track, tag_cache)
+    return mbid, read_ok, "", plex_file
+
+
 def _load_plex_playlists(plex, music_path: str = "", plex_music_path: str = "", tag_cache_file: str = "",
                          only: Optional[Set[str]] = None) -> list:
     """
@@ -884,7 +973,6 @@ def _load_plex_playlists(plex, music_path: str = "", plex_music_path: str = "", 
     read at all, in which case a MusicBrainz name lookup is used.
     """
     playlists = []
-    from plex_utils import _read_file_mbid
     tagged = untagged = unreachable = from_disk = via_plex = 0
     sample_plex_file = ""
     tag_cache = _load_tag_cache(tag_cache_file)
@@ -901,26 +989,16 @@ def _load_plex_playlists(plex, music_path: str = "", plex_music_path: str = "", 
             for t in items:
                 if getattr(t, "type", None) != "track":
                     continue
-                mbid = ""
-                local = ""
-                read_ok = False
-                plex_file = _plex_track_file(t)
-                if music_path:
-                    path = _local_path(plex_file, music_path, plex_music_path)
-                    if path and os.path.isfile(path):
-                        local = path
-                        mbid = _read_file_mbid(path)
-                        read_ok = True
-                        from_disk += 1
-                if not read_ok:
-                    mbid, read_ok = _read_mbid_via_plex(plex, t, tag_cache)
-                    if read_ok:
-                        via_plex += 1
-                        if (via_plex - (len(tag_cache) - cached_before)) == 0 and via_plex % 500 == 0:
-                            logging.info(f"[LB] Reading file tags through Plex: {via_plex} so far")
-                    else:
-                        unreachable += 1
-                        sample_plex_file = sample_plex_file or plex_file
+                mbid, read_ok, local, plex_file = _track_file_mbid(plex, t, music_path, plex_music_path, tag_cache)
+                if local:
+                    from_disk += 1
+                elif read_ok:
+                    via_plex += 1
+                    if (via_plex - (len(tag_cache) - cached_before)) == 0 and via_plex % 500 == 0:
+                        logging.info(f"[LB] Reading file tags through Plex: {via_plex} so far")
+                else:
+                    unreachable += 1
+                    sample_plex_file = sample_plex_file or plex_file
                 tagged += bool(mbid)
                 untagged += not mbid
                 tracks.append({"title": t.title, "artist": getattr(t, "grandparentTitle", None) or "Unknown Artist",
@@ -1217,8 +1295,18 @@ def _sync_listens(music_sections: list, lb_token: str, state: dict) -> None:
 PROGRESS_INTERVAL = 30  # seconds between progress log lines during long steps
 
 
-def _sync_loved(music_sections: list, lb_token: str, state: dict, mb_cache_file: str = "") -> None:
+def _sync_loved(music_sections: list, lb_token: str, state: dict, mb_cache_file: str = "", plex=None,
+                music_path: str = "", plex_music_path: str = "", tag_cache_file: str = "") -> None:
+    """
+    Love every 4-5 star Plex track on ListenBrainz. The recording id comes
+    from the file's own tags when the file can be read (from disk, or through
+    Plex when plex is given): Plex's artist and title may be stale after the
+    sanitizer renamed and retagged the file. A file without an id is looked up
+    by Plex's names on MusicBrainz.
+    """
     loved_hashes = set(state.get("lb_loved_hashes", []))
+    tag_cache = _load_tag_cache(tag_cache_file)
+    cached_before = len(tag_cache)
 
     pending = []
     rated = 0
@@ -1231,18 +1319,27 @@ def _sync_loved(music_sections: list, lb_token: str, state: dict, mb_cache_file:
             artist = getattr(track, "originalTitle", None) or getattr(track, "grandparentTitle", None) or ""
             track_hash = f"{artist}:{track.title}".lower()
             if track_hash not in loved_hashes:
-                pending.append((artist, track.title, track_hash))
+                pending.append((artist, track.title, track_hash, track))
 
-    uncached = sum(1 for a, t, _ in pending if (_normalize(a), _normalize(t)) not in _mb_cache)
+    uncached = sum(1 for a, t, _, _ in pending if (_normalize(a), _normalize(t)) not in _mb_cache)
     logging.info(f"[LB] {rated} tracks rated 4-5 stars, {rated - len(pending)} already loved, {len(pending)} to process")
     if uncached:
-        logging.info(f"[LB] {uncached} need a MusicBrainz lookup at 1 req/s: up to ~{uncached * 2 // 60 + 1} min, "
-                     "progress is logged every 30s and cached, so a restart resumes where it left off")
+        logging.info(f"[LB] Up to {uncached} may need a MusicBrainz lookup at 1 req/s (files that carry their id "
+                     f"in their tags need none): at most ~{uncached * 2 // 60 + 1} min, progress is logged every 30s "
+                     "and cached, so a restart resumes where it left off")
 
-    loved = no_mbid = rejected = unreachable = 0
+    loved = no_mbid = rejected = unreachable = from_tags = missing_file = 0
     last_report = last_save = time.time()
-    for i, (artist, title, track_hash) in enumerate(pending, 1):
-        mbid = _lookup_mbid(artist, title)
+    for i, (artist, title, track_hash, track) in enumerate(pending, 1):
+        mbid = ""
+        if music_path or plex is not None:
+            mbid, read_ok, _, _ = _track_file_mbid(plex, track, music_path, plex_music_path, tag_cache)
+            if mbid:
+                from_tags += 1
+            elif not read_ok:
+                missing_file += 1
+        if not mbid:
+            mbid = _lookup_mbid(artist, title)
         if mbid is None:
             unreachable += 1
         elif not mbid:
@@ -1264,13 +1361,20 @@ def _sync_loved(music_sections: list, lb_token: str, state: dict, mb_cache_file:
             _save_mb_cache(mb_cache_file)
             save_sync_state(state)
             last_save = now
+    if len(tag_cache) != cached_before:
+        _save_tag_cache(tag_cache_file, tag_cache)
     logging.info(f"[LB] Loved {loved} new tracks"
+                 + (f", {from_tags} by the id in their file tags" if from_tags else "")
                  + (f", {no_mbid} skipped (no MusicBrainz match)" if no_mbid else "")
                  + _unreachable_note(unreachable)
                  + (f", {rejected} rejected by ListenBrainz" if rejected else ""))
+    if missing_file:
+        logging.warning(f"[LB] {missing_file} rated tracks have no readable file behind them (Plex still lists a file "
+                        "that was renamed or deleted): scan the library in Plex and empty its trash")
 
 
-def sync_plex_to_lb(plex, lb_token: str, mb_cache_file: str = "") -> None:
+def sync_plex_to_lb(plex, lb_token: str, mb_cache_file: str = "", music_path: str = "",
+                    plex_music_path: str = "", tag_cache_file: str = "") -> None:
     """Send Plex play history and loved tracks (4-5 stars) to ListenBrainz."""
     state = load_sync_state()
     music_sections = [s for s in plex.library.sections() if s.type == "artist"]
@@ -1282,7 +1386,8 @@ def sync_plex_to_lb(plex, lb_token: str, mb_cache_file: str = "") -> None:
 
     _load_mb_cache(mb_cache_file)
     try:
-        _sync_loved(music_sections, lb_token, state, mb_cache_file)
+        _sync_loved(music_sections, lb_token, state, mb_cache_file, plex=plex, music_path=music_path,
+                    plex_music_path=plex_music_path, tag_cache_file=tag_cache_file)
     except Exception as exc:
         logging.error(f"[LB] Could not send loved tracks: {exc}")
     _save_mb_cache(mb_cache_file)

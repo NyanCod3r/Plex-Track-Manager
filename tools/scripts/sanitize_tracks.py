@@ -576,6 +576,23 @@ def _collect_release_groups(recordings):
     return options
 
 
+# "Queen Official", "MUDDYWATERSVEVO": a channel word at the end, after a space or glued to at least five letters.
+_CHANNEL_SUFFIX = re.compile(r"(?:\s+|(?<=[A-Za-z0-9]{5}))(?:vevo|official|tv|records|music|channel|topic|hd|hq)\s*$",
+                             re.IGNORECASE)
+
+
+def _looks_like_channel(artist):
+    """Identical to the app: one long word ("MUDDYWATERSVEVO") or a channel suffix ("Queen Official")."""
+    text = str(artist or "").strip()
+    return bool(text) and ((" " not in text and len(_folder_key(text)) >= 8) or bool(_CHANNEL_SUFFIX.search(text)))
+
+
+def _channel_artist(artist):
+    """'Queen Official' -> 'Queen', 'MUDDYWATERSVEVO' -> 'MUDDYWATERS'; "" when nothing was stripped."""
+    bare = _CHANNEL_SUFFIX.sub("", str(artist or "")).strip(" -_|")
+    return bare if bare and bare != str(artist or "").strip() else ""
+
+
 def canonical_metadata(artist, title, album_hint=""):
     """
     Resolve {artist, title, options, mbid, artist_id} from MusicBrainz (the
@@ -599,6 +616,28 @@ def canonical_metadata(artist, title, album_hint=""):
             t_key, a_key = _folder_key(title), _folder_key(artist)
             recs = [r for r in loose
                     if _folder_key(r.get("title") or "") == t_key and _folder_key(_first_artist_name(r)) == a_key]
+            if recs == [] and _looks_like_channel(artist):
+                # "Queen Official", "MUDDYWATERSVEVO": the artist tag is a YouTube
+                # channel name. Same as the app: the name without its channel
+                # suffix as the artist, then the title alone with the artist
+                # spelled inside the channel name.
+                bare = _channel_artist(artist)
+                if bare:
+                    recs = _search_recordings(f'recording:"{title}" AND artist:"{bare}" AND NOT secondarytype:live', limit=100)
+                    if recs:
+                        b_key = _folder_key(bare)
+                        recs = [r for r in recs if _folder_key(r.get("title") or "") == t_key
+                                and _folder_key(_first_artist_name(r)) == b_key]
+                if recs == []:
+                    by_title = _search_recordings(f'recording:"{title}" AND NOT secondarytype:live', limit=100)
+                    if by_title is None:
+                        recs = None
+                    else:
+                        recs = [r for r in by_title
+                                if _folder_key(r.get("title") or "") == t_key
+                                and len(_folder_key(_first_artist_name(r))) >= 5
+                                and _folder_key(_first_artist_name(r)) in a_key
+                                and not _is_live_recording(r, title)]
     if recs is None:
         return {"error": _last_mb_error or "request failed"}
 

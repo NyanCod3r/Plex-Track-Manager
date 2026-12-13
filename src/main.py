@@ -162,7 +162,9 @@ def main():
             discover_tracks, radar_tracks = [], []
             if lb_token:
                 log_step(1, total_steps, "Plex \u2192 ListenBrainz: listens and loved tracks")
-                sync_plex_to_lb(plex, lb_token, mb_cache_file)
+                sync_plex_to_lb(plex, lb_token, mb_cache_file, music_path=music_path,
+                                plex_music_path=os.environ.get("PLEX_MUSIC_PATH", ""),
+                                tag_cache_file=os.environ.get("PLEX_TAG_CACHE", ""))
                 log_step(2, total_steps, "Discover Weekly")
                 discover_tracks = generate_lb_discover_weekly(lb_username, lb_token, max_tracks=max_discover_tracks)
             elif network:
