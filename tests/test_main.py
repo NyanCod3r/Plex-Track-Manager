@@ -1110,6 +1110,73 @@ class TestListenBrainzReplacements(unittest.TestCase):
         self.assertEqual([t["title"] for t in result], ["new 0", "new 1"])
         self.assertEqual([c.args[0]["release_mbid"] for c in mock_release_tracks.call_args_list], ["old", "new"])
 
+    @patch("listenbrainz_utils.save_sync_state")
+    @patch("listenbrainz_utils.load_sync_state", return_value={})
+    @patch("listenbrainz_utils._release_tracks")
+    @patch("listenbrainz_utils._lb_request")
+    def test_release_radar_skips_live_releases_and_live_tracks(self, mock_get, mock_release_tracks, _load, _save):
+        """A live album (secondary type Live, or a live title) is not a release to discover."""
+        from listenbrainz_utils import generate_lb_release_radar
+
+        mock_get.return_value.json.return_value = {"payload": {"releases": [
+            {"release_mbid": "bttb", "release_group_primary_type": "Album", "confidence": 20,
+             "release_group_secondary_type": "Live", "release_name": "Back to the Beginning",
+             "artist_credit_name": "Ozzy Osbourne & Black Sabbath"},
+            {"release_mbid": "wembley", "release_group_primary_type": "Album", "confidence": 15,
+             "release_group_secondary_type": None, "release_name": "Live at Wembley 1992"},
+            {"release_mbid": "studio", "release_group_primary_type": "Album", "confidence": 1,
+             "release_group_secondary_type": None, "release_name": "Patient Number 9"},
+        ]}}
+        mock_release_tracks.return_value = [
+            {"title": "Patient Number 9", "artist": "Ozzy Osbourne"},
+            {"title": "Crazy Train (Live from Back to the Beginning)", "artist": "Ozzy Osbourne"},
+            {"title": "Live Wire", "artist": "Ozzy Osbourne"},  # a studio song that merely contains the word
+        ]
+
+        result = generate_lb_release_radar("user", "token", max_tracks=10)
+
+        self.assertEqual([c.args[0]["release_mbid"] for c in mock_release_tracks.call_args_list], ["studio"])
+        self.assertEqual([t["title"] for t in result], ["Patient Number 9", "Live Wire"])
+
+    def test_is_live_release_accepts_list_or_string_secondary_types(self):
+        from listenbrainz_utils import _is_live_release
+
+        self.assertTrue(_is_live_release({"release_group_secondary_type": ["Compilation", "Live"], "release_name": "X"}))
+        self.assertTrue(_is_live_release({"release_group_secondary_type": "live", "release_name": "X"}))
+        self.assertFalse(_is_live_release({"release_group_secondary_type": "Compilation", "release_name": "Greatest Hits"}))
+        self.assertFalse(_is_live_release({"release_group_secondary_type": None, "release_name": "Live and Let Die"}))
+
+    def test_is_live_release_name(self):
+        from listenbrainz_utils import _is_live_release_name
+
+        for name in ("Live at Wembley 1992", "Live in Texas", "Live!", "Live 2019", "MTV Unplugged",
+                     "Live", "Live: Rock in Rio", "Orion (Live in Turin 2018)"):
+            self.assertTrue(_is_live_release_name(name, "Metallica"), name)
+        for name in ("Live Through This", "Live Wire", "Live and Let Die", "Alive 2007",
+                     "Back to the Beginning", "Master of Puppets", ""):
+            self.assertFalse(_is_live_release_name(name, "Hole"), name)
+
+    @patch("listenbrainz_utils.save_sync_state")
+    @patch("listenbrainz_utils.load_sync_state", return_value={})
+    @patch("listenbrainz_utils.get_lb_playlist_tracks")
+    @patch("listenbrainz_utils._lb_request")
+    def test_discover_weekly_drops_live_recordings(self, mock_get, mock_tracks, _load, _save):
+        from listenbrainz_utils import generate_lb_discover_weekly
+
+        ext = "https://musicbrainz.org/doc/jspf#playlist"
+        mock_get.return_value.json.return_value = {"playlists": [{"playlist": {
+            "identifier": "https://listenbrainz.org/playlist/p1", "date": "2026-12-07",
+            "extension": {ext: {"additional_metadata": {"algorithm_metadata": {"source_patch": "weekly-exploration"}}}},
+        }}]}
+        mock_tracks.return_value = [
+            {"title": "Orion (Live in Turin 2018)", "creator": "Metallica", "album": "L", "duration": 1},
+            {"title": "Orion", "creator": "Metallica", "album": "Master of Puppets", "duration": 1},
+        ]
+
+        result = generate_lb_discover_weekly("user", "token")
+
+        self.assertEqual([t["title"] for t in result], ["Orion"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,7 +8,7 @@ Plex-Track-Manager syncs your Plex listening habits to ListenBrainz, generates *
 
 1. **Plex -> ListenBrainz sync**: At each cycle the app sends your recent play history to ListenBrainz and marks highly-rated tracks (4-5 stars) as loved.
 2. **Discover Weekly**: Takes tracks from your ListenBrainz "Weekly Exploration" playlist (max 20 by default).
-3. **Release Radar**: Takes your ListenBrainz fresh releases (last 30 days) and collects the track listings from MusicBrainz.
+3. **Release Radar**: Takes your ListenBrainz fresh releases (last 30 days) and collects the track listings from MusicBrainz. Live albums and live recordings are left out of both playlists.
 4. **Download**: Missing tracks are downloaded from YouTube via yt-dlp (FLAC preferred, MP3 fallback).
 5. **ListenBrainz sync**: Plex playlists are pushed to ListenBrainz. Tracks in your LB playlists that are missing from Plex are downloaded automatically.
 6. **1-Star cleanup**: Tracks you rate 1-star in Plex are deleted from the library, filesystem, and all ListenBrainz playlists they appear in.
@@ -188,7 +188,7 @@ When `LISTENBRAINZ_TOKEN` and `LISTENBRAINZ_USERNAME` are set, every sync cycle 
 1. Send new Plex plays (server owner only) to ListenBrainz as listens. The first run sends your full history unless `SYNC_FULL_HISTORY=false`.
 2. Mark tracks rated 4-5 stars in Plex as loved on ListenBrainz (matched by MusicBrainz MBID; tracks with no match are skipped).
 3. **Discover Weekly**: take up to `MAX_DISCOVER_TRACKS` tracks you have not been offered recently from your newest ListenBrainz "Weekly Exploration" playlist. ListenBrainz generates that playlist weekly once it has enough listening history; until then this step logs a notice and skips.
-4. **Release Radar**: read your ListenBrainz fresh releases from the last `RADAR_DAYS_BACK` days (albums, singles and EPs), fetch their track lists from MusicBrainz and take up to `MAX_RADAR_TRACKS` new tracks.
+4. **Release Radar**: read your ListenBrainz fresh releases from the last `RADAR_DAYS_BACK` days (albums, singles and EPs), fetch their track lists from MusicBrainz and take up to `MAX_RADAR_TRACKS` new tracks. Live albums (MusicBrainz secondary type Live, or a title like "Live at Wembley 1992") are skipped, and so is any recommended track whose title marks it as a concert recording ("Crazy Train (Live from ...)"); a song merely called "Live Wire" is kept.
 
 Tracks offered in either playlist are remembered for `RECOMMENDATION_COOLDOWN_DAYS`, so each cycle only downloads tracks you have not seen yet.
 

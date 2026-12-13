@@ -26,6 +26,7 @@ from common_utils import (
     filter_already_recommended,
     record_recommended_tracks,
 )
+from listenbrainz_utils import _live_qualified, _is_live_release_name
 
 musicbrainzngs.set_useragent("Plex-Track-Manager", "0.3.0", "https://github.com/NyanCod3r/Plex-Track-Manager")
 logging.getLogger("musicbrainzngs").setLevel(logging.WARNING)
@@ -244,6 +245,11 @@ def generate_release_radar(network, max_tracks=20, days_back=30):
                 first_release = rg.get("first-release-date", "")
                 if not first_release:
                     continue
+                # Discovery wants studio releases: skip live albums and the like.
+                if any(str(t).lower() == "live" for t in rg.get("secondary-type-list", [])) \
+                        or _is_live_release_name(rg.get("title", ""), artist_name):
+                    logging.debug(f"\U0001F4E1 [RELEASE RADAR] live release skipped: {artist_name} - {rg.get('title')}")
+                    continue
                 try:
                     if len(first_release) == 4:
                         rd = datetime(int(first_release), 1, 1)
@@ -266,7 +272,7 @@ def generate_release_radar(network, max_tracks=20, days_back=30):
                         for medium in release.get("medium-list", []):
                             for rec in medium.get("track-list", []):
                                 title = rec.get("recording", {}).get("title", "")
-                                if title:
+                                if title and not _live_qualified(title, artist_name):
                                     tracks.append({
                                         "title": title,
                                         "artist": artist_name,

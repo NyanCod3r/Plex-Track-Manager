@@ -1256,6 +1256,48 @@ def sync_plex_to_lb(plex, lb_token: str, mb_cache_file: str = "") -> None:
     save_sync_state(state)
 
 
+# An album named like a concert: "Live at Wembley 1992", "Live in Texas",
+# "Live!", "Live 2019", "MTV Unplugged". Not "Live Through This", "Live Wire",
+# "Live and Let Die", which are ordinary studio titles that start with the word.
+_LIVE_ALBUM_RE = re.compile(
+    r"^\s*(?:mtv\s+)?(?:unplugged\b|live(?:\s+(?:at|in|from|on)\b|\s*[@!:\-\u2013(]|\s+(?:19|20)\d{2}\b|\s*$))",
+    re.IGNORECASE)
+
+
+def _is_live_release_name(name: str, artist: str = "") -> bool:
+    """True when a release title names a concert recording."""
+    return bool(name) and (bool(_LIVE_ALBUM_RE.search(name)) or _live_qualified(name, artist))
+
+
+def _is_live_release(release: dict) -> bool:
+    """
+    True for a ListenBrainz fresh release whose MusicBrainz release group is a
+    live record (secondary type Live) or whose title says so, e.g. Ozzy
+    Osbourne's "Back to the Beginning". Discovery wants studio releases.
+    """
+    secondary = release.get("release_group_secondary_type") or []
+    if isinstance(secondary, str):
+        secondary = [secondary]
+    if any(str(t).lower() == "live" for t in secondary):
+        return True
+    return _is_live_release_name(release.get("release_name") or "", release.get("artist_credit_name") or "")
+
+
+def _drop_live_tracks(tracks: list, label: str) -> list:
+    """
+    Remove tracks whose title marks them as live recordings ("... (Live from
+    ...)"); a song merely called "Live Wire" stays.
+    """
+    kept = [t for t in tracks if not _live_qualified(t.get("title") or "", t.get("artist") or "")]
+    dropped = len(tracks) - len(kept)
+    if dropped:
+        logging.info(f"[{label}] Skipped {dropped} live recording(s)")
+        for t in tracks:
+            if t not in kept:
+                logging.debug(f"[{label}] live recording skipped: {t.get('artist')} - {t.get('title')}")
+    return kept
+
+
 def _finish_recommendations(tracks: list, state: dict, label: str) -> list:
     """Record the chosen tracks in the cooldown history and persist it."""
     record_recommended_tracks(state, tracks)
@@ -1295,7 +1337,7 @@ def generate_lb_discover_weekly(lb_username: str, lb_token: str, max_tracks: int
     # Filter before truncating, so the whole weekly playlist is worked through
     # across cycles instead of the same first N tracks being re-offered.
     state = load_sync_state()
-    fresh = filter_already_recommended(tracks, state, "DISCOVER WEEKLY")
+    fresh = filter_already_recommended(_drop_live_tracks(tracks, "DISCOVER WEEKLY"), state, "DISCOVER WEEKLY")
     return _finish_recommendations(fresh[:max_tracks], state, "DISCOVER WEEKLY")
 
 
@@ -1339,9 +1381,14 @@ def generate_lb_release_radar(lb_username: str, lb_token: str, max_tracks: int =
         logging.error(f"[RELEASE RADAR] Failed to get fresh releases from ListenBrainz: {exc}")
         return []
 
+    live = [r for r in releases if _is_live_release(r)]
+    for r in live:
+        logging.debug(f"[RELEASE RADAR] live release skipped: {r.get('artist_credit_name')} - {r.get('release_name')}")
+    if live:
+        logging.info(f"[RELEASE RADAR] Skipped {len(live)} live release(s)")
     releases = [
         r for r in releases
-        if r.get("release_mbid") and r.get("release_group_primary_type") in ("Album", "Single", "EP")
+        if r not in live and r.get("release_mbid") and r.get("release_group_primary_type") in ("Album", "Single", "EP")
     ]
     releases.sort(key=lambda r: (r.get("confidence") or 0, r.get("release_date") or ""), reverse=True)
 
@@ -1353,7 +1400,8 @@ def generate_lb_release_radar(lb_username: str, lb_token: str, max_tracks: int =
         if len(tracks) >= max_tracks:
             break
         try:
-            tracks.extend(filter_already_recommended(_release_tracks(release), state, "RELEASE RADAR"))
+            tracks.extend(filter_already_recommended(
+                _drop_live_tracks(_release_tracks(release), "RELEASE RADAR"), state, "RELEASE RADAR"))
         except Exception as exc:
             logging.debug(f"[RELEASE RADAR] Could not get tracks for '{release.get('release_name')}': {exc}")
     return _finish_recommendations(tracks[:max_tracks], state, "RELEASE RADAR")
