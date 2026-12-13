@@ -12,6 +12,7 @@
 
 ### Bug Fixes
 
+* concert recordings are looked up once, and their studio track stays downloadable ([2210530](https://github.com/NyanCod3r/Plex-Track-Manager/commit/221053012c2d10420aae48f55299087be110d2ca))
 * sanitizer tags every file lacking a MusicBrainz id; playlist sync never removes blind ([6505251](https://github.com/NyanCod3r/Plex-Track-Manager/commit/6505251959dbcfa1697cf6cfcaa5448d9face35d))
 
 ## [0.11.0](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.10.0...v0.11.0) (2026-12-13)
