@@ -802,6 +802,11 @@ def process_track(path, root, structure, apply_changes, auto_yes, stats):
         return None
 
     hits = find_triggers(path, tags)
+    if not (tags.get("musicbrainz_trackid") or [""])[0]:
+        # Files the app downloaded carry no YouTube junk (it is stripped on
+        # download) but, before v0.11, no MusicBrainz id either: that alone is
+        # a reason to look the track up, so the app can match it by id.
+        hits.append(("no MusicBrainz id", "tags"))
     if not hits:
         return None
     triggered = {}
@@ -962,7 +967,7 @@ def main():
     print(f"\nRoot: {root}")
     print(f"Structure: {structure}  ->  {FOLDER_STRUCTURES[structure]}")
     print(f"Mode: {mode}")
-    print(f"Trigger words: {', '.join(TRIGGER_WORDS)}")
+    print(f"Trigger words: {', '.join(TRIGGER_WORDS)}; a file without a MusicBrainz id is always processed")
     if not args.apply:
         print("Hint: run with --apply to actually move + retag files.\n")
 

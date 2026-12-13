@@ -717,6 +717,24 @@ class TestSanitizerParity(unittest.TestCase):
         tags["purl"] = ["https://www.youtube.com/watch?v=x"]
         self.assertEqual(san.find_triggers("/m/x.mp3", tags), [("youtube", "tag 'purl'")])
 
+    def test_file_without_id_is_processed_even_without_trigger_words(self):
+        """An app download: clean tags, no YouTube junk, but no MusicBrainz id -> looked up and tagged."""
+        san = self._sanitizer()
+        tags = {"title": ["Down Underground"], "artist": ["Chris Liberator"], "albumartist": ["Chris Liberator"],
+                "album": ["Techno Punks"]}
+        canon = {"artist": "Chris Liberator", "title": "Down Underground", "mbid": "rec-du", "artist_id": "", "options": []}
+        stats = {"applied": 0, "preview": 0, "skipped": 0, "flagged": 0, "unreadable": 0, "errors": 0,
+                 "mb_failed": 0, "clean": 0}
+        path = "/m/PL/Chris Liberator/Techno Punks/Chris Liberator - Down Underground.flac"
+        with patch.object(san, "read_tags", return_value=tags), \
+             patch.object(san, "canonical_metadata", return_value=canon), \
+             patch.object(san, "write_tags", return_value=True) as write, \
+             patch.object(san, "move_file", side_effect=lambda p, n, b: n), \
+             patch("sys.stdout"):
+            san.process_track(path, "/m", "artist_album", True, True, stats)
+        self.assertEqual(stats["applied"], 1)
+        self.assertEqual(write.call_args.args[4]["musicbrainz_trackid"], "rec-du")
+
     def test_already_clean_file_is_not_rewritten(self):
         """A file that already carries the sanitizer's result is counted as clean, not applied again."""
         san = self._sanitizer()
@@ -955,6 +973,18 @@ class TestPlaylistSyncRectify(unittest.TestCase):
         remove.assert_not_called()
         self.assertEqual((summary["added"], summary["removed"], summary["updated"]), (1, 2, 1))
 
+    def test_no_removal_when_no_file_could_be_read(self):
+        import listenbrainz_utils as lb
+        lb.plex_load_stats.update(tagged=0, untagged=4, unreachable=4)
+        try:
+            with patch("listenbrainz_utils._load_plex_playlists", side_effect=lambda *a, **k: [dict(p, items=[dict(i) for i in p["items"]]) for p in self.PLEX]):
+                summary, add, remove, _, _ = self._run(remove_extra=True, music_path="/nowhere")
+        finally:
+            lb.plex_load_stats.update(tagged=0, untagged=0, unreachable=0)
+        remove.assert_not_called()
+        add.assert_called_once()
+        self.assertEqual(summary["removed"], 0)
+
     def test_only_filters_playlists(self):
         summary, add, _, _, _ = self._run(only={"Other"})
         add.assert_not_called()
@@ -977,7 +1007,8 @@ class TestPlaylistSyncRectify(unittest.TestCase):
             out = lb._load_plex_playlists(plex, "/music", "/Volume3/Archive/Music")
         read.assert_called_once_with("/music/Metal/Metallica/MOP/Metallica - Orion.flac")
         self.assertEqual(out, [{"title": "Metal", "items": [{"title": "Orion", "artist": "Metallica", "mbid": "rec-orion",
-                                                            "file": "/Volume3/Archive/Music/Metal/Metallica/MOP/Metallica - Orion.flac"}]}])
+                                                            "file": "/Volume3/Archive/Music/Metal/Metallica/MOP/Metallica - Orion.flac",
+                                                            "local": "/music/Metal/Metallica/MOP/Metallica - Orion.flac"}]}])
 
 
 class TestListenBrainzReplacements(unittest.TestCase):

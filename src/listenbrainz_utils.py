@@ -721,6 +721,18 @@ def _plex_track_file(track) -> str:
         return ""
 
 
+plex_load_stats = {"tagged": 0, "untagged": 0, "unreachable": 0}  # filled by _load_plex_playlists
+
+
+def _no_id_reason(track: dict, music_path: str) -> str:
+    """Why a Plex track has no recording id, for the log."""
+    if not music_path:
+        return "no exact MusicBrainz match by name; set MUSIC_PATH so the id is read from the file"
+    if not track.get("local"):
+        return "file not readable from here so its id tag was not read, and no exact MusicBrainz match by name"
+    return "no MusicBrainz id in the file and no exact match by name; run sanitize_tracks.py on it"
+
+
 def _load_plex_playlists(plex, music_path: str = "", plex_music_path: str = "") -> list:
     """
     Every Plex playlist as {title, items: [{title, artist, mbid}]}. The mbid is
@@ -743,10 +755,12 @@ def _load_plex_playlists(plex, music_path: str = "", plex_music_path: str = "") 
                 if getattr(t, "type", None) != "track":
                     continue
                 mbid = ""
+                local = ""
+                plex_file = _plex_track_file(t)
                 if music_path:
-                    plex_file = _plex_track_file(t)
                     path = _local_path(plex_file, music_path, plex_music_path)
                     if path and os.path.isfile(path):
+                        local = path
                         mbid = _read_file_mbid(path)
                     else:
                         unreachable += 1
@@ -754,11 +768,12 @@ def _load_plex_playlists(plex, music_path: str = "", plex_music_path: str = "") 
                 tagged += bool(mbid)
                 untagged += not mbid
                 tracks.append({"title": t.title, "artist": getattr(t, "grandparentTitle", None) or "Unknown Artist",
-                               "mbid": mbid, "file": _plex_track_file(t)})
+                               "mbid": mbid, "file": plex_file, "local": local})
             if tracks:
                 playlists.append({"title": pl.title, "items": tracks})
     except Exception as exc:
         logging.warning(f"[LB] Could not load playlists from Plex: {exc}")
+    plex_load_stats.update(tagged=tagged, untagged=untagged, unreachable=unreachable)
     if music_path and (tagged or untagged):
         logging.info(f"[LB] Plex playlist tracks: {tagged} with a MusicBrainz id in their file tags, "
                      f"{untagged} resolved by name lookup")
@@ -801,6 +816,11 @@ def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: 
 
     json_playlists = _load_json_playlists(plex_json_path)
     plex_playlists = _load_plex_playlists(plex, music_path, plex_music_path)
+    if remove_extra and music_path and plex_load_stats["unreachable"] and not plex_load_stats["tagged"]:
+        logging.error("[LB] Not removing anything from ListenBrainz: none of the Plex files could be read from here, "
+                      "so no id is certain. Fix MUSIC_PATH/PLEX_MUSIC_PATH or run where the files are; "
+                      "adding goes ahead.")
+        remove_extra = False
     merged = _merge_playlists(json_playlists, plex_playlists)
     merged = [pl for pl in merged if pl["title"] not in _LB_SYNC_EXCLUDED and (not only or pl["title"] in only)]
     tag = "[LB][DRY-RUN]" if dry_run else "[LB]"
@@ -889,7 +909,7 @@ def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: 
                                 added += 1
                             else:
                                 logging.info(f"{tag} '{name}': cannot add '{t.get('artist')} - {t.get('title')}' "
-                                             "(no MusicBrainz id, sanitize the file first)")
+                                             f"({_no_id_reason(t, music_path)})")
                     else:
                         pl_unmatched = []
                         added, skipped_tracks = add_tracks_to_lb_playlist(mbid, lb_token, missing, unmatched_out=pl_unmatched)
