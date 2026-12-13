@@ -45,7 +45,7 @@ from listenbrainz_utils import (
     generate_lb_release_radar,
 )
 
-VERSION = "0.11.0" # x-release-please-version
+VERSION = "0.12.0" # x-release-please-version
 
 log_level = (os.environ.get("LOG_LEVEL") or "INFO").upper()
 if log_level not in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):

@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.12.0](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.11.0...v0.12.0) (2026-12-13)
+
+
+### Features
+
+* discovery skips live albums and live recordings ([08c42e7](https://github.com/NyanCod3r/Plex-Track-Manager/commit/08c42e76954f8fb9ffdc3fb8bf3ff2f678227f7b))
+* playlist rectifier deletes live files through Plex and runs from any machine ([35e7970](https://github.com/NyanCod3r/Plex-Track-Manager/commit/35e7970a21c2f4659bb75b079d4bb61ae715b33a))
+* playlist rectifier reads file ids through the Plex server ([5a34ca2](https://github.com/NyanCod3r/Plex-Track-Manager/commit/5a34ca2b0179e5d6e74a28af51fd4121ba8ab58a))
+
+
+### Bug Fixes
+
+* sanitizer tags every file lacking a MusicBrainz id; playlist sync never removes blind ([6505251](https://github.com/NyanCod3r/Plex-Track-Manager/commit/6505251959dbcfa1697cf6cfcaa5448d9face35d))
+
 ## [0.11.0](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.10.0...v0.11.0) (2026-12-13)
 
 
