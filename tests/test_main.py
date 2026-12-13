@@ -691,6 +691,28 @@ class TestSanitizerParity(unittest.TestCase):
         self.assertEqual(listenbrainz_utils.FILLER_WORDS, san.FILLER_WORDS)
         for t in TestFillerQualifier.CASES:
             self.assertEqual(listenbrainz_utils.drop_filler_qualifier(t), san.drop_filler_qualifier(t), t)
+            self.assertEqual(listenbrainz_utils.title_candidates(t), san.title_candidates(t), t)
+        rec = {"title": "Puercos", "disambiguation": 'spanish edit of "Pigs", explicit'}
+        for q in ("Pigs", "Spanish Version", "feat. Mellow Man Ace", "Club Mix", "Original Mix", "Explicit"):
+            self.assertEqual(listenbrainz_utils.qualifier_explained(q, rec), san.qualifier_explained(q, rec), q)
+
+    def test_sanitizer_matches_a_qualified_title_to_the_plain_recording(self):
+        san = self._sanitizer()
+        san._canonical_cache.clear()
+        puercos = {"id": "puercos", "title": "Puercos", "disambiguation": 'spanish edit of "Pigs", explicit',
+                   "artist-credit": [{"name": "Cypress Hill", "artist": {"name": "Cypress Hill", "id": "ch"}}],
+                   "releases": [{"title": "Los grandes éxitos en español",
+                                 "release-group": {"title": "Los grandes éxitos en español", "primary-type": "Album", "secondary-types": ["Compilation"]}}]}
+        # strict full title: nothing; loose: the hit, rejected by the exact-title rule; base title: the hit
+        with patch.object(san, "_search_recordings", side_effect=[[], [puercos], [puercos]]) as search:
+            result = san.canonical_metadata("Cypress Hill", "Puercos (Pigs) - Spanish Version", "Los Grandes Éxitos En Español")
+        self.assertEqual(search.call_args.args[0], 'recording:"Puercos" AND artist:"Cypress Hill" AND NOT secondarytype:live')
+        self.assertEqual((result["title"], result["mbid"]), ("Puercos", "puercos"))
+        # "Pigs - Spanish Version" must not become the English "Pigs": nothing explains "Spanish".
+        san._canonical_cache.clear()
+        pigs = dict(puercos, id="pigs", title="Pigs", disambiguation="")
+        with patch.object(san, "_search_recordings", side_effect=[[], [pigs], [pigs]]):
+            self.assertIsNone(san.canonical_metadata("Cypress Hill", "Pigs - Spanish Version"))
 
     def test_sanitizer_derives_the_plain_title_from_a_mix_leftover(self):
         san = self._sanitizer()
@@ -1671,3 +1693,62 @@ class TestFillerQualifier(unittest.TestCase):
         self.assertEqual(mock_get.call_args.kwargs["params"]["query"],
                          'recording:"Take Me Into Your Skin" AND artist:"Trentemøller" AND NOT secondarytype:live')
         self.assertEqual(lb._mb_cache[("trentemøller", "take me into your skin mix")], "tmiys")
+
+
+class TestQualifiedTitleMatch(unittest.TestCase):
+    """A title with qualifiers MusicBrainz does not carry matches the plain recording when the hit explains them."""
+
+    def setUp(self):
+        import listenbrainz_utils as lb
+        self.lb = lb
+        lb._mb_cache.clear()
+
+    @staticmethod
+    def _rec(rid, title, disambiguation="", artist="Cypress Hill"):
+        return {"id": rid, "title": title, "disambiguation": disambiguation,
+                "artist-credit": [{"name": artist, "artist": {"name": artist}}],
+                "releases": [{"release-group": {"primary-type": "Album", "secondary-types": []}}]}
+
+    def test_title_candidates(self):
+        self.assertEqual(self.lb.title_candidates("Puercos (Pigs) - Spanish Version"),
+                         [("Puercos (Pigs) - Spanish Version", []), ("Puercos (Pigs)", ["Spanish Version"]),
+                          ("Puercos", ["Spanish Version", "Pigs"])])
+        self.assertEqual(self.lb.title_candidates("Highway 49 (feat. Eric Clapton)"),
+                         [("Highway 49 (feat. Eric Clapton)", []), ("Highway 49", ["feat. Eric Clapton"])])
+        self.assertEqual(self.lb.title_candidates("Orion"), [("Orion", [])])
+
+    def test_qualifier_explained(self):
+        puercos = self._rec("p", "Puercos", 'spanish edit of "Pigs", explicit')
+        pigs = self._rec("g", "Pigs")
+        self.assertTrue(self.lb.qualifier_explained("Pigs", puercos))
+        self.assertTrue(self.lb.qualifier_explained("Spanish Version", puercos))
+        self.assertTrue(self.lb.qualifier_explained("feat. Mellow Man Ace", pigs))
+        self.assertTrue(self.lb.qualifier_explained("Original Mix", pigs))
+        self.assertFalse(self.lb.qualifier_explained("Spanish Version", pigs))
+        self.assertFalse(self.lb.qualifier_explained("Club Mix", pigs))
+        self.assertFalse(self.lb.qualifier_explained("Jah Scoop Remix", pigs))
+
+    def _lookup(self, artist, title, base_hits):
+        empty = MagicMock(status_code=200, headers={}); empty.json.return_value = {"recordings": []}
+        base = MagicMock(status_code=200, headers={}); base.json.return_value = {"recordings": base_hits}
+        with patch("listenbrainz_utils.time.sleep"), \
+             patch.object(self.lb._session, "get", side_effect=[empty, empty, base]) as get:
+            mbid = self.lb._lookup_mbid(artist, title)
+        return mbid, get.call_args.kwargs["params"]["query"]
+
+    def test_spanish_version_matches_the_spanish_recording_only(self):
+        puercos = self._rec("puercos", "Puercos", 'spanish edit of "Pigs", explicit')
+        mbid, query = self._lookup("Cypress Hill", "Puercos (Pigs) - Spanish Version", [puercos])
+        self.assertEqual(mbid, "puercos")
+        self.assertEqual(query, 'recording:"Puercos" AND artist:"Cypress Hill" AND NOT secondarytype:live')
+        self.lb._mb_cache.clear()
+        mbid, _ = self._lookup("Cypress Hill", "Pigs - Spanish Version", [self._rec("pigs", "Pigs")])
+        self.assertEqual(mbid, "")
+
+    def test_feat_credit_and_club_mix(self):
+        mbid, _ = self._lookup("Howlin' Wolf", "Highway 49 (feat. Eric Clapton)",
+                               [self._rec("h49", "Highway 49", artist="Howlin' Wolf")])
+        self.assertEqual(mbid, "h49")
+        self.lb._mb_cache.clear()
+        mbid, _ = self._lookup("Black Sabbath", "Snowblind - Club Mix", [self._rec("snow", "Snowblind", artist="Black Sabbath")])
+        self.assertEqual(mbid, "")

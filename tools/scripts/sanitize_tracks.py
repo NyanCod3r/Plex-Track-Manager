@@ -190,6 +190,52 @@ def drop_filler_qualifier(title):
     return text
 
 
+# A trailing qualifier that is a featured-artist or producer credit, not a variant.
+_CREDIT_QUALIFIER_RE = re.compile(r"^\s*(?:feat\.?|ft\.?|featuring|with|prod\.?(?:\s+by)?)\b", re.IGNORECASE)
+
+
+def title_candidates(title):
+    """
+    The asked title, then the title with its trailing qualifiers dropped one
+    at a time, each with the list of qualifiers dropped so far:
+    'Puercos (Pigs) - Spanish Version' -> [('Puercos (Pigs) - Spanish Version', []),
+    ('Puercos (Pigs)', ['Spanish Version']), ('Puercos', ['Spanish Version', 'Pigs'])].
+    Identical in app and sanitizer (parity test).
+    """
+    text = str(title or "").strip()
+    out = [(text, [])]
+    dropped = []
+    for _ in range(3):
+        m = _QUALIFIER_RE.search(text)
+        if not m:
+            break
+        qualifier = (m.group(2) if m.group(2) is not None else (m.group(3) or "")).strip()
+        base = m.group(1).strip(" -")
+        if not base or not qualifier:
+            break
+        dropped = dropped + [qualifier]
+        text = base
+        out.append((text, dropped))
+    return out
+
+
+def qualifier_explained(qualifier, rec):
+    """
+    True when the words dropped from the asked title do not point at another
+    recording than this hit: a featured-artist credit, filler words only, or
+    words the hit's own title or disambiguation carries ("Pigs", "Spanish"
+    both appear in 'spanish edit of "Pigs"'). "Club Mix", "Radio Edit" and
+    the like are explained by nothing and so never match the plain song.
+    """
+    if _CREDIT_QUALIFIER_RE.search(qualifier or ""):
+        return True
+    words = [w for w in re.findall(r"[a-z0-9]+", str(qualifier or "").lower()) if w not in FILLER_WORDS]
+    if not words:
+        return True
+    carried = set(re.findall(r"[a-z0-9]+", f"{rec.get('title') or ''} {rec.get('disambiguation') or ''}".lower()))
+    return any(len(w) >= 3 and w in carried for w in words)
+
+
 def strip_words(text):
     """Remove every configured junk word/phrase from `text` and clean leftovers."""
     if not text:
@@ -642,6 +688,25 @@ def canonical_metadata(artist, title, album_hint=""):
             t_key, a_key = _folder_key(title), _folder_key(artist)
             recs = [r for r in loose
                     if _folder_key(r.get("title") or "") == t_key and _folder_key(_first_artist_name(r)) == a_key]
+            if recs == []:
+                # "Puercos (Pigs) - Spanish Version" is MusicBrainz's "Puercos": ask for the
+                # title without its qualifiers, accept a hit that explains every dropped one.
+                candidates = title_candidates(title)
+                if len(candidates) > 1:
+                    base = _search_recordings(
+                        f'recording:"{candidates[-1][0]}" AND artist:"{artist}" AND NOT secondarytype:live', limit=100)
+                    if base is None:
+                        recs = None
+                    else:
+                        for cand, dropped in candidates[1:]:
+                            c_key = _folder_key(cand)
+                            recs = [r for r in base
+                                    if _folder_key(r.get("title") or "") == c_key
+                                    and _folder_key(_first_artist_name(r)) == a_key
+                                    and not _is_live_recording(r, cand)
+                                    and all(qualifier_explained(q, r) for q in dropped)]
+                            if recs:
+                                break
             if recs == [] and _looks_like_channel(artist):
                 # "Queen Official", "MUDDYWATERSVEVO": the artist tag is a YouTube
                 # channel name. Same as the app: the name without its channel

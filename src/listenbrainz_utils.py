@@ -170,6 +170,52 @@ def drop_filler_qualifier(title):
     return text
 
 
+# A trailing qualifier that is a featured-artist or producer credit, not a variant.
+_CREDIT_QUALIFIER_RE = re.compile(r"^\s*(?:feat\.?|ft\.?|featuring|with|prod\.?(?:\s+by)?)\b", re.IGNORECASE)
+
+
+def title_candidates(title):
+    """
+    The asked title, then the title with its trailing qualifiers dropped one
+    at a time, each with the list of qualifiers dropped so far:
+    'Puercos (Pigs) - Spanish Version' -> [('Puercos (Pigs) - Spanish Version', []),
+    ('Puercos (Pigs)', ['Spanish Version']), ('Puercos', ['Spanish Version', 'Pigs'])].
+    Identical in app and sanitizer (parity test).
+    """
+    text = str(title or "").strip()
+    out = [(text, [])]
+    dropped = []
+    for _ in range(3):
+        m = _QUALIFIER_RE.search(text)
+        if not m:
+            break
+        qualifier = (m.group(2) if m.group(2) is not None else (m.group(3) or "")).strip()
+        base = m.group(1).strip(" -")
+        if not base or not qualifier:
+            break
+        dropped = dropped + [qualifier]
+        text = base
+        out.append((text, dropped))
+    return out
+
+
+def qualifier_explained(qualifier, rec):
+    """
+    True when the words dropped from the asked title do not point at another
+    recording than this hit: a featured-artist credit, filler words only, or
+    words the hit's own title or disambiguation carries ("Pigs", "Spanish"
+    both appear in 'spanish edit of "Pigs"'). "Club Mix", "Radio Edit" and
+    the like are explained by nothing and so never match the plain song.
+    """
+    if _CREDIT_QUALIFIER_RE.search(qualifier or ""):
+        return True
+    words = [w for w in re.findall(r"[a-z0-9]+", str(qualifier or "").lower()) if w not in FILLER_WORDS]
+    if not words:
+        return True
+    carried = set(re.findall(r"[a-z0-9]+", f"{rec.get('title') or ''} {rec.get('disambiguation') or ''}".lower()))
+    return any(len(w) >= 3 and w in carried for w in words)
+
+
 def _bare(text: str) -> str:
     """Normalized text without bracketed qualifiers: 'Snowblind (2009 Remaster)' -> 'snowblind'."""
     return _normalize(re.sub(r"\s*[\(\[][^\)\]]*[\)\]]", "", text or ""))
@@ -248,6 +294,21 @@ def _recording_rank(rec: dict, title: str) -> int:
         if rg.get("primary-type") in ("Album", "Single", "EP"):
             best = max(best, 1 if rg.get("secondary-types") else 3)
     return rank + best
+
+
+def _pick_qualified_recording(recs: list, artist: str, candidates: list) -> str:
+    """
+    The best studio recording whose title is the asked title with some of its
+    trailing qualifiers dropped, each dropped qualifier being explained by the
+    hit (qualifier_explained). Shorter titles are tried last. "" when none.
+    """
+    for cand, dropped in candidates[1:]:
+        ok = [rec for rec in recs
+              if _is_this_song(rec, artist, cand) and not _is_live_recording(rec, cand)
+              and all(qualifier_explained(q, rec) for q in dropped)]
+        if ok:
+            return max(ok, key=lambda rec: _recording_rank(rec, cand)).get("id", "")
+    return ""
 
 
 def _pick_recording(recs: list, artist: str, title: str, exact_only: bool, studio_only: bool = False) -> str:
@@ -370,6 +431,21 @@ def _lookup_mbid(artist: str, title: str) -> Optional[str]:
         mbid = _pick_recording(loose, artist, title, exact_only=True)
         if loose and not mbid:
             logging.debug(f"[MB] Loose search for '{artist} - {title}' only found other songs, treating as no match")
+
+    if not mbid:
+        # "Puercos (Pigs) - Spanish Version" is MusicBrainz's "Puercos" ('spanish
+        # edit of "Pigs"'), "Highway 49 (feat. Eric Clapton)" its "Highway 49":
+        # ask for the title without its qualifiers and accept a hit only when
+        # every dropped qualifier is explained by it.
+        candidates = title_candidates(title)
+        if len(candidates) > 1:
+            recs = _mb_search(_strict_query(artist, candidates[-1][0]))
+            if recs is None:
+                mb_stats["unreachable"] += 1
+                return None
+            mbid = _pick_qualified_recording(recs, artist, candidates)
+            if mbid:
+                logging.debug(f"[MB] '{artist} - {title}' matched as '{candidates[-1][0]}' with its qualifiers explained")
 
     if not mbid and _looks_like_channel(artist):
         # "Queen Official - ...", "MUDDYWATERSVEVO - Mannish Boy": the artist
