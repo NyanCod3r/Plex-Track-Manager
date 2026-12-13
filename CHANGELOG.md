@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.0](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.10.0...v0.11.0) (2026-12-13)
+
+
+### Features
+
+* live recordings resolved to the studio track, studio-first MusicBrainz ranking, sanitizer idempotency ([7ce9b76](https://github.com/NyanCod3r/Plex-Track-Manager/commit/7ce9b765dd3cdbf7b7643d893c9ae2d04ca5d4c9))
+
 ## [0.10.0](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.9.1...v0.10.0) (2026-12-12)
 
 
