@@ -46,6 +46,11 @@ MB_COOL_OFF = 300            # seconds lookups stay paused once tripped
 LISTENS_PER_REQUEST = 100
 
 _mb_cache: dict = {}         # (artist, title) -> mbid, or "" when MusicBrainz has no such recording
+# Studio recordings found for concert tracks live in the same cache under a
+# prefixed key, so they persist (a miss too, as STUDIO_MISS) without counting
+# as "this recording is in Plex": the whole point is that it is not yet.
+STUDIO_KEY_PREFIX = "studio\x1e"
+STUDIO_MISS = "-"
 _mb_last_request: float = 0.0
 _mb_consecutive_failures = 0
 _mb_down_until: float = 0.0
@@ -108,7 +113,7 @@ def get_plex_mbid_set() -> set:
     previous sync cycle, so if an LB track's MBID is in this set, it is
     already present in the Plex library.
     """
-    return {v for v in _mb_cache.values() if v}
+    return {v for k, v in _mb_cache.items() if v and not k[0].startswith(STUDIO_KEY_PREFIX)}
 
 
 def _save_unmatched(unmatched_dir: str, playlist_name: str, tracks: list) -> None:
@@ -285,7 +290,8 @@ def _mb_search(query: str) -> Optional[list]:
         except requests.RequestException as exc:
             _mb_last_request = time.time()
             reason = str(exc)
-        logging.debug(f"[MB] {reason}, attempt {attempt + 1}/{MB_MAX_ATTEMPTS} for {query!r}, waiting {wait}s")
+        log = logging.info if attempt >= 2 else logging.debug  # a long stall must show in the normal log
+        log(f"[MB] MusicBrainz {reason}, attempt {attempt + 1}/{MB_MAX_ATTEMPTS} for {query!r}, waiting {wait}s")
         time.sleep(wait)
     _mb_consecutive_failures += 1
     if _mb_consecutive_failures >= MB_TRIP_AFTER:
@@ -375,13 +381,24 @@ def _live_qualified(title: str, artist: str = "") -> bool:
     return bool(clean) and looks_live(title) and _normalize(clean) != _normalize(title)
 
 
+def _studio_key(artist: str, title: str) -> tuple:
+    return (STUDIO_KEY_PREFIX + _normalize(artist), _normalize(title))
+
+
 def _lookup_studio_mbid(artist: str, title: str) -> Optional[str]:
     """
-    The id of the studio recording of this song, asked of MusicBrainz afresh
-    (the cache may hold a concert recording from an older, looser lookup); the
-    answer replaces the cached entry. "" when MusicBrainz has no studio
+    The id of the studio recording of this song. Asked of MusicBrainz once,
+    ignoring the plain name cache (it may hold a concert recording from an
+    older, looser lookup), and remembered under a studio key, a miss included,
+    so a concert track costs one lookup in its life and not one per cycle. The
+    plain entry for the clean title is dropped rather than set to the studio
+    id: that id in the plain cache would count as "already in Plex" and the
+    studio track would never be downloaded. "" when MusicBrainz has no studio
     recording of it, None when MusicBrainz could not be reached.
     """
+    key = _studio_key(artist, title)
+    if key in _mb_cache:
+        return "" if _mb_cache[key] == STUDIO_MISS else _mb_cache[key]
     recs = _mb_search(f'recording:"{title}" AND artist:"{artist}" AND NOT secondarytype:live')
     if recs is None:
         mb_stats["unreachable"] += 1
@@ -393,11 +410,12 @@ def _lookup_studio_mbid(artist: str, title: str) -> Optional[str]:
             mb_stats["unreachable"] += 1
             return None
         mbid = _pick_recording(loose, artist, title, exact_only=True, studio_only=True)
-    _mb_cache[(_normalize(artist), _normalize(title))] = mbid
+    _mb_cache[key] = mbid or STUDIO_MISS
+    _mb_cache.pop((_normalize(artist), _normalize(title)), None)
     return mbid
 
 
-def _substitute_live(tracks: list) -> Tuple[list, list, list]:
+def _substitute_live(tracks: list, label: str = "") -> Tuple[list, list, list]:
     """
     Replace every Plex track whose title or file name says it is a concert
     recording by the studio recording of the same song (M16), so ListenBrainz
@@ -408,16 +426,31 @@ def _substitute_live(tracks: list) -> Tuple[list, list, list]:
     original title in "live_title".
     """
     out, replaced, unresolved = [], [], []
+    plan = []  # (track, clean title or None when it is not a concert recording), in playlist order
     for t in tracks:
         artist, title = t.get("artist", ""), t.get("title", "")
         stem = os.path.splitext(os.path.basename(t.get("file") or ""))[0]
         if _live_qualified(title, artist):
-            clean = _studio_title(title, artist)
+            plan.append((t, _studio_title(title, artist)))
         elif stem and _live_qualified(stem, artist):
-            clean = title if not _live_qualified(title) else _studio_title(stem, artist)
+            plan.append((t, title if not _live_qualified(title) else _studio_title(stem, artist)))
         else:
+            plan.append((t, None))
+    total = sum(1 for _, clean in plan if clean is not None)
+    uncached = sum(1 for t, clean in plan if clean is not None and _studio_key(t.get("artist", ""), clean) not in _mb_cache)
+    prefix = f"{label}: " if label else ""
+    if uncached >= 5:
+        logging.info(f"[LB] {prefix}{uncached} concert recording(s) to resolve on MusicBrainz, "
+                     f"about {uncached * 2}s plus any MusicBrainz retries")
+    n = 0
+    for t, clean in plan:
+        if clean is None:
             out.append(t)
             continue
+        artist, title = t.get("artist", ""), t.get("title", "")
+        n += 1
+        if uncached >= 5 and n % 10 == 0:
+            logging.info(f"[LB] {prefix}concert recordings {n}/{total} checked")
         studio = _lookup_studio_mbid(artist, clean)
         if studio:
             fixed = dict(t, mbid=studio, title=clean, live_title=title)
@@ -975,7 +1008,7 @@ def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: 
 
     for pl in merged:
         name = pl["title"]
-        tracks, live_fixed, live_unresolved = _substitute_live(pl["items"])
+        tracks, live_fixed, live_unresolved = _substitute_live(pl["items"], name)
         live_total += len(live_fixed)
         live_done = []  # replaced live tracks whose studio recording is on ListenBrainz now
         try:

@@ -1,6 +1,7 @@
 from unittest.mock import patch, MagicMock, PropertyMock
 import unittest
 import os
+import tempfile
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -1263,10 +1264,39 @@ class TestLiveRecordingRecovery(unittest.TestCase):
         self.lb._mb_cache[("metallica", "orion")] = "rec-live"
         live = self._rec("rec-live", "Orion", secondary=["Live"])
         studio = self._rec("rec-studio", "Orion")
-        with patch.object(self.lb, "_mb_search", return_value=[live, studio]):
+        with patch.object(self.lb, "_mb_search", return_value=[live, studio]) as search:
             self.assertEqual(self.lb._lookup_studio_mbid("Metallica", "Orion"), "rec-studio")
-        self.assertEqual(self.lb._mb_cache[("metallica", "orion")], "rec-studio")
-        self.assertEqual(self.lb._lookup_mbid("Metallica", "Orion"), "rec-studio")  # the fix is what the app sees now
+            # The concert id is gone from the plain cache, and the studio id is not put there:
+            # there it would count as "already in Plex" and never be downloaded.
+            self.assertNotIn(("metallica", "orion"), self.lb._mb_cache)
+            self.assertNotIn("rec-studio", self.lb.get_plex_mbid_set())
+            self.assertEqual(self.lb._lookup_mbid("Metallica", "Orion"), "rec-studio")  # a fresh lookup finds the fix
+            # Asked once in its life, not once per cycle.
+            calls = search.call_count
+            self.assertEqual(self.lb._lookup_studio_mbid("Metallica", "Orion"), "rec-studio")
+            self.assertEqual(search.call_count, calls)
+
+    def test_studio_lookup_remembers_a_miss_across_cycles(self):
+        with patch.object(self.lb, "_mb_search", return_value=[]) as search:
+            self.assertEqual(self.lb._lookup_studio_mbid("KEXP", "Old Devils"), "")
+            self.assertEqual(search.call_count, 2)  # strict then loose
+            self.assertEqual(self.lb._lookup_studio_mbid("KEXP", "Old Devils"), "")
+            self.assertEqual(search.call_count, 2)
+        # The miss survives a save/load round trip, unlike plain name misses.
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "mb.json")
+            self.lb._save_mb_cache(path)
+            self.lb._mb_cache.clear()
+            self.lb._load_mb_cache(path)
+        with patch.object(self.lb, "_mb_search") as search:
+            self.assertEqual(self.lb._lookup_studio_mbid("KEXP", "Old Devils"), "")
+            search.assert_not_called()
+        self.assertEqual(self.lb.get_plex_mbid_set(), set())
+
+    def test_studio_lookup_unreachable_is_not_remembered(self):
+        with patch.object(self.lb, "_mb_search", return_value=None):
+            self.assertIsNone(self.lb._lookup_studio_mbid("Metallica", "Orion"))
+        self.assertNotIn(self.lb._studio_key("Metallica", "Orion"), self.lb._mb_cache)
 
     def test_substitute_live_by_title_or_file_name_and_leaves_unresolved_alone(self):
         tracks = [
