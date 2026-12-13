@@ -146,6 +146,30 @@ def _normalize(text: str) -> str:
     return " ".join(t.split())
 
 
+# A trailing qualifier made only of these words names no other recording:
+# "Take Me Into Your Skin - Mix", "Song (Original Mix)", "Song (Album Version)"
+# are the plain track. "Club Mix", "Radio Edit", "Remix" are not and stay.
+# Identical in app and sanitizer (parity test).
+FILLER_WORDS = frozenset({"original", "mix", "version", "album", "official", "audio", "video",
+                          "hd", "hq", "full", "lyrics", "edition"})
+_QUALIFIER_RE = re.compile(r"^(.*\S)\s*(?:[\(\[]([^\)\]]*)[\)\]]|\s-\s([^-\(\)\[\]]*))\s*$")
+
+
+def drop_filler_qualifier(title):
+    """'Take Me Into Your Skin - Mix' -> 'Take Me Into Your Skin'; 'Song - Club Mix' unchanged."""
+    text = str(title or "").strip()
+    for _ in range(2):
+        m = _QUALIFIER_RE.search(text)
+        if not m:
+            break
+        qualifier = m.group(2) if m.group(2) is not None else (m.group(3) or "")
+        words = re.findall(r"[a-z0-9]+", qualifier.lower())
+        if not words or not all(w in FILLER_WORDS for w in words) or not m.group(1).strip(" -"):
+            break
+        text = m.group(1).strip(" -")
+    return text
+
+
 def _bare(text: str) -> str:
     """Normalized text without bracketed qualifiers: 'Snowblind (2009 Remaster)' -> 'snowblind'."""
     return _normalize(re.sub(r"\s*[\(\[][^\)\]]*[\)\]]", "", text or ""))
@@ -331,6 +355,7 @@ def _lookup_mbid(artist: str, title: str) -> Optional[str]:
     cache_key = (_normalize(artist), _normalize(title))
     if cache_key in _mb_cache:
         return _mb_cache[cache_key]
+    title = drop_filler_qualifier(title)  # "Song - Mix", "Song (Original Mix)": ask for "Song"
 
     recs = _mb_search(_strict_query(artist, title))
     if recs is None:

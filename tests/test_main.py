@@ -687,6 +687,26 @@ class TestSanitizerParity(unittest.TestCase):
         self.assertEqual(set(plex_utils.SINGLE_ALIASES), set(san.SINGLE_ALIASES))
         self.assertEqual(set(plex_utils.YOUTUBE_JUNK_TAGS), set(san.YOUTUBE_JUNK_TAGS))
         self.assertEqual(plex_utils.LIVE_MARKERS, san.LIVE_MARKERS)
+        import listenbrainz_utils
+        self.assertEqual(listenbrainz_utils.FILLER_WORDS, san.FILLER_WORDS)
+        for t in TestFillerQualifier.CASES:
+            self.assertEqual(listenbrainz_utils.drop_filler_qualifier(t), san.drop_filler_qualifier(t), t)
+
+    def test_sanitizer_derives_the_plain_title_from_a_mix_leftover(self):
+        san = self._sanitizer()
+        self.assertEqual(san.derive_query("/m/Trentemøller - Take Me Into Your Skin - Mix.flac", {}),
+                         ("Trentemøller", "Take Me Into Your Skin"))
+        self.assertEqual(san.derive_query("/m/Sterling Moss - Down Underground - Original Mix.flac", {}),
+                         ("Sterling Moss", "Down Underground"))
+        self.assertEqual(san.derive_query("/m/x.flac", {"artist": ["Ciuciek"], "title": ["We're Going To London (Original Mix)"]}),
+                         ("Ciuciek", "We're Going To London"))
+        san._canonical_cache.clear()
+        rec = {"id": "tmiys", "title": "Take Me Into Your Skin", "artist-credit": [{"name": "Trentemøller", "artist": {"name": "Trentemøller", "id": "a"}}],
+               "releases": [{"title": "The Last Resort", "release-group": {"primary-type": "Album", "secondary-types": []}}]}
+        with patch.object(san, "_search_recordings", return_value=[rec]) as search:
+            result = san.canonical_metadata("Trentemøller", "Take Me Into Your Skin - Mix")
+        self.assertEqual(search.call_args.args[0], 'recording:"Take Me Into Your Skin" AND artist:"Trentemøller" AND NOT secondarytype:live')
+        self.assertEqual((result["title"], result["mbid"]), ("Take Me Into Your Skin", "tmiys"))
 
     def test_looks_live_matches(self):
         import plex_utils
@@ -1617,3 +1637,37 @@ class TestLovedTracksUseFileIds(unittest.TestCase):
             self.lb._sync_loved([section], "tok", {})
         read.assert_not_called()
         self.assertEqual(post.call_args.args[2]["recording_mbid"], "rec-muddy")
+
+
+class TestFillerQualifier(unittest.TestCase):
+    """'Song - Mix' and 'Song (Original Mix)' are the plain song; 'Song - Club Mix' is another recording."""
+
+    CASES = ["Take Me Into Your Skin - Mix", "Down Underground - Original Mix", "We're Going To London (Original Mix)",
+             "Black Mud [Official Audio]", "Song (Album Version)", "Song - Club Mix", "Song - Radio Edit",
+             "Infected Rejected - Infect The Acid Remix", "Song (Live)", "Mix", "Original", "A - B - Mix", "Song (feat. X) (Original Mix)"]
+
+    def test_drop_filler_qualifier(self):
+        from listenbrainz_utils import drop_filler_qualifier as d
+        self.assertEqual(d("Take Me Into Your Skin - Mix"), "Take Me Into Your Skin")
+        self.assertEqual(d("Down Underground - Original Mix"), "Down Underground")
+        self.assertEqual(d("We're Going To London (Original Mix)"), "We're Going To London")
+        self.assertEqual(d("Black Mud [Official Audio]"), "Black Mud")
+        self.assertEqual(d("Song (Album Version)"), "Song")
+        self.assertEqual(d("A - B - Mix"), "A - B")
+        self.assertEqual(d("Song (feat. X) (Original Mix)"), "Song (feat. X)")
+        for same in ("Song - Club Mix", "Song - Radio Edit", "Infected Rejected - Infect The Acid Remix", "Song (Live)",
+                     "Mix", "Original", "Song - Trentemøller Remix", ""):
+            self.assertEqual(d(same), same, same)
+
+    @patch("listenbrainz_utils.time.sleep")
+    def test_lookup_asks_for_the_plain_title(self, _sleep):
+        import listenbrainz_utils as lb
+        lb._mb_cache.clear()
+        rec = {"id": "tmiys", "title": "Take Me Into Your Skin",
+               "artist-credit": [{"name": "Trentemøller", "artist": {"name": "Trentemøller"}}]}
+        resp = MagicMock(status_code=200, headers={}); resp.json.return_value = {"recordings": [rec]}
+        with patch.object(lb._session, "get", return_value=resp) as mock_get:
+            self.assertEqual(lb._lookup_mbid("Trentemøller", "Take Me Into Your Skin - Mix"), "tmiys")
+        self.assertEqual(mock_get.call_args.kwargs["params"]["query"],
+                         'recording:"Take Me Into Your Skin" AND artist:"Trentemøller" AND NOT secondarytype:live')
+        self.assertEqual(lb._mb_cache[("trentemøller", "take me into your skin mix")], "tmiys")

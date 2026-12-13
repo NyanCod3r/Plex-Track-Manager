@@ -166,6 +166,30 @@ def sanitize_name(name):
     return " ".join(_smart_title(w) for w in words if w)
 
 
+# A trailing qualifier made only of these words names no other recording:
+# "Take Me Into Your Skin - Mix", "Song (Original Mix)", "Song (Album Version)"
+# are the plain track. "Club Mix", "Radio Edit", "Remix" are not and stay.
+# Identical in app and sanitizer (parity test).
+FILLER_WORDS = frozenset({"original", "mix", "version", "album", "official", "audio", "video",
+                          "hd", "hq", "full", "lyrics", "edition"})
+_QUALIFIER_RE = re.compile(r"^(.*\S)\s*(?:[\(\[]([^\)\]]*)[\)\]]|\s-\s([^-\(\)\[\]]*))\s*$")
+
+
+def drop_filler_qualifier(title):
+    """'Take Me Into Your Skin - Mix' -> 'Take Me Into Your Skin'; 'Song - Club Mix' unchanged."""
+    text = str(title or "").strip()
+    for _ in range(2):
+        m = _QUALIFIER_RE.search(text)
+        if not m:
+            break
+        qualifier = m.group(2) if m.group(2) is not None else (m.group(3) or "")
+        words = re.findall(r"[a-z0-9]+", qualifier.lower())
+        if not words or not all(w in FILLER_WORDS for w in words) or not m.group(1).strip(" -"):
+            break
+        text = m.group(1).strip(" -")
+    return text
+
+
 def strip_words(text):
     """Remove every configured junk word/phrase from `text` and clean leftovers."""
     if not text:
@@ -380,14 +404,15 @@ def derive_query(path, tags):
     stem = os.path.splitext(os.path.basename(path))[0]
     if " - " in stem:
         artist, title = [part.strip() for part in stem.split(" - ", 1)]
-        return strip_words(artist.replace("_", " ")), strip_words(title.replace("_", " "))
+        # "Original" is a junk word, so "Song - Original Mix" came out as "Song - Mix": drop such leftovers.
+        return strip_words(artist.replace("_", " ")), drop_filler_qualifier(strip_words(title.replace("_", " ")))
 
     artist = strip_words((tags.get("artist") or [""])[0] or "")
     title = strip_words((tags.get("title") or [""])[0] or "")
     # Tags often contain "Artist - Title (Official Video)"; drop the artist prefix.
     if artist and title.lower().startswith(artist.lower() + " - "):
         title = title[len(artist) + 3:].strip()
-    return artist, title
+    return artist, drop_filler_qualifier(title)
 
 
 # ---------------------------------------------------------------------------
@@ -600,6 +625,7 @@ def canonical_metadata(artist, title, album_hint=""):
     Returns None when MusicBrainz knows no such recording, and {"error": why}
     when MusicBrainz could not be reached (not cached, so a later file retries).
     """
+    title = drop_filler_qualifier(title)
     key = (artist.lower(), title.lower())
     if key in _canonical_cache:
         return _canonical_cache[key]
