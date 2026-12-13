@@ -218,6 +218,8 @@ MBID lookups are cached in memory and optionally persisted to `MB_CACHE_FILE`. T
 
 MusicBrainz sheds load with `503 busy` answers even for clients that stay under its rate limit. A lookup that gets one is retried for the time MusicBrainz asks (`Retry-After`), up to six attempts. A lookup that still fails is never cached as "no match": the track is skipped for this cycle, counted in the log as "MusicBrainz unreachable", left out of the unmatched file, and looked up again next cycle. After five failed lookups in a row, lookups pause for five minutes so an outage does not stall the cycle. Only hits are persisted to `MB_CACHE_FILE`; genuine misses are remembered for the life of the process and looked up again after a restart.
 
+A lookup asks for the studio recording. A well-known song has dozens of concert recordings on MusicBrainz that outrank its album version, so the search excludes recordings that only exist on live releases (unless the title itself names a concert recording), and among the hits the plain album version is preferred over demos, edits, instrumentals and compilation-only variants. A Plex playlist track whose title or file name describes a concert recording ("Orion (Turin, Italy - February 10, 2018)") is put on ListenBrainz as the studio recording of that song, and a concert id an older lookup cached for it is replaced. `tools/scripts/sync_playlists_to_lb.py` additionally deletes such a file once the studio recording is on ListenBrainz, so the app downloads the right track. Ids cached by older versions for cleanly titled tracks may still be concert recordings; delete `MB_CACHE_FILE` once to have them looked up again.
+
 ---
 
 ## Troubleshooting

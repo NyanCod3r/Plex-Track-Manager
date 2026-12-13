@@ -31,6 +31,7 @@ Scripts that talk to Plex or ListenBrainz read the same environment variables as
 | Empty folders left behind after moving files | `remove_empty_folders.py` |
 | Rate a whole Plex playlist at once (for example 1 star to purge it) | `plex_rate_playlist.py` |
 | Make ListenBrainz playlists match Plex playlists (add and remove), without running the loop | `sync_playlists_to_lb.py` |
+| A concert recording was downloaded instead of the studio track (`Orion (Turin, Italy - 2018)`) | `sync_playlists_to_lb.py` puts the studio recording on ListenBrainz and deletes the file; the app downloads the right one |
 | Save Plex playlists to the JSON file the app can read | `export_plex_playlists.py` |
 
 Typical cleanup order after a messy import: `fix_sync_conflicts.py`, `fix_track_numbers.py`, `sanitize_tracks.py`, `merge_duplicate_folders.py`, `dedupe_music.py`, `remove_empty_folders.py`.
@@ -39,7 +40,7 @@ Typical cleanup order after a messy import: `fix_sync_conflicts.py`, `fix_track_
 
 ### sanitize_tracks.py
 
-Re-names and re-tags files that carry yt-dlp junk. A file is only touched when a trigger word (`vevo`, `rhino`, `official video`, a YouTube URL in the tags, ...) is found in its name or tags. The clean artist, title and album come from MusicBrainz, the database ListenBrainz uses. Files whose original name shares no words with the MusicBrainz match are flagged as possibly wrong audio and skipped. So are files whose old title or filename says the audio is a concert recording (`Live at`, a date, `(Turin, Italy - February 10, 2018)`, `@ Wacken 2019`): they are never given the studio recording's id; delete them or rate them 1 star in Plex.
+Re-names and re-tags files that carry yt-dlp junk. A file is only touched when a trigger word (`vevo`, `rhino`, `official video`, a YouTube URL in the tags, ...) is found in its name or in the tags yt-dlp fills (title, artist, album, comment, description, purl); a label called Rhino in the `organization` tag does not count. A file that already carries exactly what the sanitizer would write is reported as `already clean` and left alone, so rerunning the script is cheap. The clean artist, title and album come from MusicBrainz, the database ListenBrainz uses. Files whose original name shares no words with the MusicBrainz match are flagged as possibly wrong audio and skipped. So are files whose old title or filename says the audio is a concert recording (`Live at`, a date, `(Turin, Italy - February 10, 2018)`, `@ Wacken 2019`): they are never given the studio recording's id; delete them or rate them 1 star in Plex.
 
 `--root` can be the music folder (`<root>/<playlist>/<artist>/<album>`) or a single playlist folder (`<root>/<artist>/<album>`); the script tells the two apart by checking whether the top folder is the track's artist. A track that already sits in an album folder, or has an album tag, keeps that album without asking. When it has none, MusicBrainz is consulted: official studio releases only, with live, compilation and other secondary-type releases offered only when nothing else exists. Your answer is remembered for the rest of the run.
 
@@ -145,7 +146,12 @@ python3 sync_playlists_to_lb.py --dry-run        # show what would be added and 
 python3 sync_playlists_to_lb.py                  # do it
 python3 sync_playlists_to_lb.py --no-remove      # add only, like the app
 python3 sync_playlists_to_lb.py --playlist Metal # one playlist (repeatable)
+python3 sync_playlists_to_lb.py --keep-live       # replace live recordings on ListenBrainz but keep the files
 ```
+
+Live recordings are repaired on the way. A Plex track whose title or file name says it is a concert recording (`Orion (Turin, Italy - February 10, 2018)`, `One - Live at Wembley 1992`) is not pushed as it is. The script asks MusicBrainz afresh for the studio recording of that song, ignoring the cache (an old lookup may have stored the concert recording's id, which is replaced), picks only a recording that is not on a live release, and puts that on ListenBrainz. Once it is there the local live file is deleted and a Plex scan is triggered, so the app downloads the studio track on its next cycle. When MusicBrainz has no studio recording of the song, or cannot be reached, the track is left exactly as it is, on disk and on ListenBrainz. A song that is merely called `Live Wire` or `Live and Let Die` is not a live recording and is synced normally. `--keep-live` does everything but the delete; `--dry-run` shows which files would go.
+
+Lookups by name also avoid concert recordings for cleanly titled tracks: the search excludes live releases and prefers the plain album version over demos and edits. Ids that an older version cached in `MB_CACHE_FILE` were not chosen that way. To redo them, delete the cache file once before running the script where the files are; tracks whose files carry an id need no lookup, the rest cost one MusicBrainz request each.
 
 Run `--dry-run` first: a track you removed from ListenBrainz by hand but still have in the Plex playlist comes back, because Plex is the source of truth here.
 

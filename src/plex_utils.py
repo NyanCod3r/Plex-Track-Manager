@@ -402,13 +402,13 @@ def ensure_local_files(tracks: list, playlist_name: str, music_path: str):
         if track_exists_in_directory(album_folder, safe_track):
             logging.debug(f"\U00002705 [{playlist_name}] Already exists: '{safe_artist} - {safe_track}'")
             if mb_ids:
-                ensure_mbid_tag(find_track_in_directory(album_folder, safe_track), mb_ids)
+                ensure_mbid_tag(find_track_in_directory(album_folder, safe_track), mb_ids, track_name)
             continue
 
         if find_and_rename_track_by_tag(album_folder, artist_name, track_name, expected_filepath):
             logging.debug(f"\U0001F504 [{playlist_name}] Found by metadata, renamed: '{safe_artist} - {safe_track}'")
             if mb_ids:
-                ensure_mbid_tag(expected_filepath, mb_ids)
+                ensure_mbid_tag(expected_filepath, mb_ids, track_name)
             continue
 
         if expected_filepath in queued_paths:
@@ -790,11 +790,13 @@ def _apply_mb_ids(audio, mb_ids: dict) -> None:
             audio[key] = value
 
 
-def ensure_mbid_tag(path: str, mb_ids: dict) -> bool:
+def ensure_mbid_tag(path: str, mb_ids: dict, track_name: str = "") -> bool:
     """
     Backfill MusicBrainz ids into a file that already exists but was downloaded
     before ids were written (or came from elsewhere). Returns True when the
-    file was changed. Never overwrites an existing recording id.
+    file was changed. Never overwrites an existing recording id, and never
+    gives the studio recording's id to a file whose own title tag says it is a
+    concert recording (M16): that file is a wrong download to be replaced.
     """
     mbid = (mb_ids or {}).get("musicbrainz_trackid", "")
     if not mbid or not path or not os.path.isfile(path):
@@ -806,6 +808,12 @@ def ensure_mbid_tag(path: str, mb_ids: dict) -> bool:
         current = audio.get("musicbrainz_trackid") or []
         if current and str(current[0]).strip():
             register_file_mbid(path, str(current[0]).strip())
+            return False
+        emb_title = str((audio.get("title") or [""])[0])
+        if looks_live(emb_title, track_name):
+            logging.warning(f"\u26A0\uFE0F  [MBID] Not tagging '{os.path.basename(path)}' with the studio id: its title "
+                            f"'{emb_title}' says it is a live recording. Run tools/scripts/sync_playlists_to_lb.py "
+                            "to replace it, or rate it 1 star in Plex.")
             return False
         _apply_mb_ids(audio, mb_ids)
         audio.save()

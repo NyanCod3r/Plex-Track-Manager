@@ -91,6 +91,11 @@ AUDIO_EXTS = (".flac", ".mp3")
 # Tags that hold YouTube junk (video description / URL) and are cleared on save.
 YOUTUBE_JUNK_TAGS = ("comment", "description", "synopsis", "purl")
 
+# Only these tags are searched for trigger words: the ones yt-dlp fills in.
+# Tags such as "organization" (the record label, e.g. "Rhino") or "copyright"
+# are legitimate and would re-trigger a clean file on every run.
+TRIGGER_TAGS = ("title", "artist", "albumartist", "album") + YOUTUBE_JUNK_TAGS
+
 MUSICBRAINZ_API = "https://musicbrainz.org/ws/2"
 USER_AGENT = "plex-track-manager-sanitizer/1.0 (https://github.com/NyanCod3r/Plex-Track-Manager)"
 MB_RATE_LIMIT = 1.0  # seconds between MusicBrainz requests
@@ -329,15 +334,41 @@ def find_triggers(path, tags):
     hits = []
     fn = os.path.basename(path).lower()
     for word in TRIGGER_WORDS:
-        if word in fn:
+        if word.lower() in fn:
             hits.append((word, "filename"))
     for key, values in tags.items():
+        if key.lower() not in TRIGGER_TAGS:
+            continue
         for value in values:
             low = str(value).lower()
             for word in TRIGGER_WORDS:
-                if word in low:
+                if word.lower() in low:
                     hits.append((word, f"tag '{key}'"))
     return hits
+
+
+def already_clean(path, new_path, tags, artist, title, album, mb_ids):
+    """
+    True when the file already carries exactly what the sanitizer would write
+    and sits where it would be moved: nothing to do, whatever triggered it
+    (a legit "Pt. 1" title, a label called Rhino...).
+    """
+    if os.path.abspath(new_path) != os.path.abspath(path):
+        return False
+    if any(tags.get(k) for k in YOUTUBE_JUNK_TAGS):
+        return False
+
+    def first(key):
+        return (tags.get(key) or [""])[0]
+
+    if (first("artist"), first("title"), first("albumartist")) != (artist, title, artist):
+        return False
+    if album and first("album") != album:
+        return False
+    for key, value in (mb_ids or {}).items():
+        if value and first(key) != value:
+            return False
+    return True
 
 
 def derive_query(path, tags):
@@ -442,15 +473,68 @@ def _release_group_key(rec_release):
     return _folder_key(rg.get("title") or rec_release.get("title") or "")
 
 
-def _pick_recording(recs, album_hint):
-    """The recording whose releases include the album the file is filed under; else the best search hit."""
+def _normalize_text(text):
+    return re.sub(r"[^a-z0-9]+", " ", str(text or "").lower()).strip()
+
+
+# Words that mark a recording as a variant of the song, not the song itself.
+_VARIANT_WORDS = re.compile(r"\b(demo|instrumental|edit|edited|mix|remix|version|rehearsal|take|outtake|acoustic|"
+                            r"radio|karaoke|a cappella|acapella|alternate|rough|early)\b", re.IGNORECASE)
+
+
+def _is_live_recording(rec, asked_title=""):
+    """A concert recording: says so in title or disambiguation, or only exists on live releases (M16)."""
+    if looks_live(rec.get("title") or "", asked_title):
+        return True
+    if "live" in _normalize_text(rec.get("disambiguation") or "").split():
+        return True
+    types = [{str(t).lower() for t in ((rel.get("release-group") or {}).get("secondary-types") or [])}
+             for rel in rec.get("releases") or []]
+    return bool(types) and all("live" in t for t in types)
+
+
+def _recording_rank(rec, title):
+    """
+    How well a recording stands for *the* studio recording of title (higher is
+    better): exact title, no "demo"/"edit" disambiguation, an official release
+    on a plain studio album/single/EP rather than only a compilation.
+    Must stay identical to listenbrainz_utils._recording_rank (parity test).
+    """
+    rank = 0
+    rec_title = rec.get("title") or ""
+    if _normalize_text(rec_title) == _normalize_text(title):
+        rank += 4
+    elif _VARIANT_WORDS.search(rec_title) and not _VARIANT_WORDS.search(title):
+        rank -= 4
+    disambiguation = rec.get("disambiguation") or ""
+    if not disambiguation:
+        rank += 2
+    elif _VARIANT_WORDS.search(disambiguation):
+        rank -= 4
+    best = 0
+    for rel in rec.get("releases") or []:
+        if (rel.get("status") or "Official") != "Official":
+            continue
+        rg = rel.get("release-group") or {}
+        if rg.get("primary-type") in ("Album", "Single", "EP"):
+            best = max(best, 1 if rg.get("secondary-types") else 3)
+    return rank + best
+
+
+def _pick_recording(recs, album_hint, title=""):
+    """
+    The recording whose releases include the album the file is filed under;
+    else the best studio recording (never a concert one, M16; the plain album
+    version before demos, edits and compilation-only variants).
+    """
     if album_hint:
         hint = _folder_key(_bare_album(album_hint))
         for rec in recs:
             for rel in rec.get("releases", []):
                 if (rel.get("status") or "Official") == "Official" and _release_group_key(rel) == hint:
                     return rec
-    return recs[0]
+    studio = [rec for rec in recs if not _is_live_recording(rec, title)] or recs
+    return max(studio, key=lambda rec: _recording_rank(rec, title))
 
 
 _TYPE_ORDER = {"Album": 0, "Single": 1, "EP": 2}
@@ -505,7 +589,7 @@ def canonical_metadata(artist, title, album_hint=""):
 
     # One search, maximum page size: a well-covered song has dozens of live
     # recordings and the studio album must not fall off the end of the page.
-    recs = _search_recordings(f'recording:"{title}" AND artist:"{artist}"', limit=100)
+    recs = _search_recordings(f'recording:"{title}" AND artist:"{artist}" AND NOT secondarytype:live', limit=100)
     if recs == []:
         # Same looser fallback the app uses; keep only hits that are really this song.
         loose = _search_recordings(f"{title} {artist}", limit=100)
@@ -520,7 +604,7 @@ def canonical_metadata(artist, title, album_hint=""):
 
     result = None
     if recs:
-        rec = _pick_recording(recs, album_hint)
+        rec = _pick_recording(recs, album_hint, title)
         canon_artist = _first_artist_name(rec) or next((_first_artist_name(r) for r in recs if _first_artist_name(r)), "")
         result = {
             "artist": canon_artist or artist,
@@ -788,6 +872,10 @@ def process_track(path, root, structure, apply_changes, auto_yes, stats):
     album = normalize_album(album)
 
     new_path = build_new_path(base, structure, artist, title, album, ext)
+    if already_clean(path, new_path, tags, artist, title, album, mb_ids):
+        print(f"  = already clean: {os.path.relpath(path, root)}")
+        stats["clean"] += 1
+        return None
     mismatch = radical_mismatch(old_artist, old_title, artist, title)
 
     print("\n" + "=" * 78)
@@ -885,7 +973,8 @@ def main():
                 files.append(os.path.join(dirpath, fn))
     files.sort()
 
-    stats = {"applied": 0, "preview": 0, "skipped": 0, "flagged": 0, "unreadable": 0, "errors": 0, "mb_failed": 0}
+    stats = {"applied": 0, "preview": 0, "skipped": 0, "flagged": 0, "unreadable": 0, "errors": 0, "mb_failed": 0,
+             "clean": 0}
     print(f"Scanning {len(files)} audio file(s)...\n")
 
     for path in files:
@@ -913,6 +1002,7 @@ def main():
     else:
         print(f"  Previewed (dry-run): {stats['preview']}")
     print(f"  Skipped : {stats['skipped']}")
+    print(f"  Already clean: {stats['clean']}")
     print(f"  Flagged : {stats['flagged']}")
     print(f"  Errors  : {stats['errors']}")
     if stats["unreadable"]:

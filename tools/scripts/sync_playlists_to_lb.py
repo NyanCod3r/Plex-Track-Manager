@@ -32,6 +32,13 @@ Environment variables (same as the app):
     PLEX_PLAYLISTS_JSON   - optional extra playlists file (default: <repo>/src/plex_playlists.json)
     MB_CACHE_FILE         - MusicBrainz ID cache; reuse the app's /data file to skip lookups
     UNMATCHED_TRACKS_JSON - where tracks with no MusicBrainz match are written (optional)
+
+A Plex track whose title or file name says it is a concert recording ("Orion
+(Turin, Italy - February 10, 2018)", "One - Live at Wembley") is put on
+ListenBrainz as the studio recording of that song, found afresh on MusicBrainz
+(an older cached concert id is replaced), and its local file is then deleted
+so the app downloads the studio track on its next cycle. When no studio
+recording is found the track is left alone. --keep-live keeps the files.
 """
 
 import argparse
@@ -45,6 +52,7 @@ sys.path.insert(0, os.path.join(REPO_ROOT, "src"))
 from plexapi.server import PlexServer  # noqa: E402
 
 from listenbrainz_utils import sync_playlists_to_lb  # noqa: E402
+from plex_utils import trigger_plex_scan  # noqa: E402
 
 
 def main():
@@ -54,6 +62,9 @@ def main():
                         help="Add missing tracks only, never remove (what the app's cycle does).")
     parser.add_argument("--playlist", action="append", metavar="NAME",
                         help="Only this playlist (repeatable). Default: all except Discover Weekly / Release Radar.")
+    parser.add_argument("--keep-live", action="store_true",
+                        help="Do not delete local live recordings after their studio recording has been put on "
+                             "ListenBrainz (by default they are deleted so the app downloads the studio track).")
     parser.add_argument("--verbose", action="store_true", help="Debug logging (per-track detail).")
     args = parser.parse_args()
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format="%(levelname)s %(message)s")
@@ -81,11 +92,16 @@ def main():
         remove_extra=not args.no_remove, dry_run=args.dry_run,
         music_path=music_path, plex_music_path=plex_music_path,
         only=set(args.playlist) if args.playlist else None,
+        delete_live=not args.keep_live,
     )
     prefix = "would: " if args.dry_run else ""
     print(f"{prefix}created {summary['created']}, updated {summary['updated']}, unchanged {summary['skipped']}, "
           f"tracks added {summary['added']}, removed {summary['removed']}, errors {summary['errors']}"
+          + (f", {summary['live_replaced']} live recording(s) replaced by the studio track" if summary.get("live_replaced") else "")
+          + (f", {summary['live_deleted']} live file(s) deleted" if summary.get("live_deleted") else "")
           + (f", {summary['unreachable']} skipped (MusicBrainz unreachable)" if summary.get("unreachable") else ""))
+    if summary.get("live_deleted") and not args.dry_run:
+        trigger_plex_scan(plex, music_path)
     return 1 if summary["errors"] else 0
 
 

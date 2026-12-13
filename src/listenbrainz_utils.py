@@ -38,6 +38,7 @@ MB_API_BASE = "https://musicbrainz.org/ws/2"
 MB_USER_AGENT = "plex-track-manager/1.0 (plex-track-manager)"
 MAX_TRACKS_PER_ADD = 100
 MB_RATE_LIMIT = 1.0
+MB_SEARCH_LIMIT = 25  # hits per search: the plain album version must be on the page, after demos, edits and promos
 MB_MAX_ATTEMPTS = 6          # tries per search when MusicBrainz answers 503/429 or the network fails
 MB_MAX_RETRY_WAIT = 10       # seconds; Retry-After is honoured up to this
 MB_TRIP_AFTER = 5            # consecutive failed searches before lookups are paused
@@ -167,12 +168,77 @@ def _is_this_song(rec: dict, artist: str, title: str) -> bool:
     return any(_normalize(n) == want for n in _credit_names(rec))
 
 
-def _pick_recording(recs: list, artist: str, title: str, exact_only: bool) -> str:
-    """The MBID of the first recording that is really this song; with exact_only False
-    the first hit is accepted when none matches exactly (a strict artist-filtered query)."""
-    for rec in recs:
-        if _is_this_song(rec, artist, title):
-            return rec.get("id", "")
+def _is_live_recording(rec: dict, asked_title: str = "") -> bool:
+    """
+    True when a MusicBrainz recording is a concert recording: its title or
+    disambiguation says so, or every release it appears on is a live release
+    (release-group secondary type "Live"). asked_title keeps a song that is
+    itself called "Live Wire" from counting.
+    """
+    from plex_utils import looks_live
+    if looks_live(rec.get("title") or "", asked_title):
+        return True
+    if "live" in _normalize(rec.get("disambiguation") or "").split():
+        return True
+    types = []
+    for rel in rec.get("releases") or []:
+        rg = rel.get("release-group") or {}
+        types.append({str(t).lower() for t in (rg.get("secondary-types") or [])})
+    return bool(types) and all("live" in t for t in types)
+
+
+# Words that mark a recording as a variant of the song, not the song itself.
+_VARIANT_WORDS = re.compile(r"\b(demo|instrumental|edit|edited|mix|remix|version|rehearsal|take|outtake|acoustic|"
+                            r"radio|karaoke|a cappella|acapella|alternate|rough|early)\b", re.IGNORECASE)
+
+
+def _recording_rank(rec: dict, title: str) -> int:
+    """
+    How well a MusicBrainz recording stands for *the* studio recording of
+    title (higher is better): the exact title rather than "Orion (instrumental)",
+    no disambiguation such as "1985 demo" or "bootleg edited version", and an
+    official release on a plain studio album, single or EP rather than only on
+    a compilation. Search order alone puts demos and bootleg edits first.
+    Must stay identical to sanitize_tracks._recording_rank (parity test).
+    """
+    rank = 0
+    rec_title = rec.get("title") or ""
+    if _normalize(rec_title) == _normalize(title):
+        rank += 4
+    elif _VARIANT_WORDS.search(rec_title) and not _VARIANT_WORDS.search(title):
+        rank -= 4
+    disambiguation = rec.get("disambiguation") or ""
+    if not disambiguation:
+        rank += 2
+    elif _VARIANT_WORDS.search(disambiguation):
+        rank -= 4
+    best = 0
+    for rel in rec.get("releases") or []:
+        if (rel.get("status") or "Official") != "Official":
+            continue
+        rg = rel.get("release-group") or {}
+        if rg.get("primary-type") in ("Album", "Single", "EP"):
+            best = max(best, 1 if rg.get("secondary-types") else 3)
+    return rank + best
+
+
+def _pick_recording(recs: list, artist: str, title: str, exact_only: bool, studio_only: bool = False) -> str:
+    """
+    The MBID of the recording that is really this song, preferring a studio
+    recording over a concert one (M16) and, among those, the plain album
+    version over demos, edits and compilation-only variants (_recording_rank).
+    With exact_only False the first hit is accepted when none matches exactly
+    (a strict artist-filtered query); with studio_only True only a studio
+    recording is ever returned.
+    """
+    exact = [rec for rec in recs if _is_this_song(rec, artist, title)]
+    studio = [rec for rec in exact if not _is_live_recording(rec, title)]
+    if studio:
+        return max(studio, key=lambda rec: _recording_rank(rec, title)).get("id", "")
+    if studio_only:
+        return ""
+    if exact:
+        return exact[0].get("id", "")
     if exact_only or not recs:
         return ""
     return recs[0].get("id", "")
@@ -197,7 +263,7 @@ def _mb_search(query: str) -> Optional[list]:
         try:
             resp = _session.get(
                 f"{MB_API_BASE}/recording/",
-                params={"query": query, "fmt": "json", "limit": 5},
+                params={"query": query, "fmt": "json", "limit": MB_SEARCH_LIMIT},
                 headers={"User-Agent": MB_USER_AGENT},
                 timeout=15,
             )
@@ -231,6 +297,20 @@ def _mb_search(query: str) -> Optional[list]:
     return None
 
 
+def _strict_query(artist: str, title: str) -> str:
+    """
+    The artist-filtered recording search. Unless the title itself asks for a
+    concert recording ("Orion (Live)", not "Live Wire"), recordings that only
+    exist on live releases are excluded in the query: a well-known song has
+    dozens of concert recordings that outrank its studio version, so a page of
+    hits may otherwise hold no studio recording at all (M16).
+    """
+    query = f'recording:"{title}" AND artist:"{artist}"'
+    if not _live_qualified(title, artist):
+        query += " AND NOT secondarytype:live"
+    return query
+
+
 def _lookup_mbid(artist: str, title: str) -> Optional[str]:
     """
     Look up a MusicBrainz recording MBID for the given artist and title.
@@ -247,7 +327,7 @@ def _lookup_mbid(artist: str, title: str) -> Optional[str]:
     if cache_key in _mb_cache:
         return _mb_cache[cache_key]
 
-    recs = _mb_search(f'recording:"{title}" AND artist:"{artist}"')
+    recs = _mb_search(_strict_query(artist, title))
     if recs is None:
         mb_stats["unreachable"] += 1
         return None
@@ -263,6 +343,118 @@ def _lookup_mbid(artist: str, title: str) -> Optional[str]:
 
     _mb_cache[cache_key] = mbid
     return mbid
+
+
+_LIVE_SEPARATORS = re.compile(r"\s+(?:-|\u2013|\||/)\s+|:\s+")
+
+
+def _studio_title(title: str, artist: str = "") -> str:
+    """
+    The song a live-qualified title is a recording of:
+    'Orion (Turin, Italy - February 10, 2018)' -> 'Orion',
+    'One - Live at Wembley 1992' -> 'One', 'Metallica: Orion (Live)' -> 'Orion'.
+    A title without a live qualifier ('Live and Let Die') comes back unchanged.
+    """
+    from plex_utils import _LIVE_RE
+    text = str(title or "")
+    text = re.sub(r"\s*[\(\[][^\)\]]*[\)\]]",
+                  lambda m: "" if _LIVE_RE.search(m.group(0)) else m.group(0), text)
+    parts = _LIVE_SEPARATORS.split(text)
+    while len(parts) > 1 and _LIVE_RE.search(parts[-1]):
+        parts.pop()
+    text = parts[-1] if len(parts) == 1 else " - ".join(parts)
+    text = re.sub(r"\s+live\s+(?:at|in|from|on)\b.*$", "", text, flags=re.IGNORECASE)
+    if artist and len(parts) > 1 and _normalize(parts[0]) == _normalize(artist):
+        text = " - ".join(parts[1:])  # "Metallica - Orion" with the artist repeated
+    return text.strip(" -\u2013|/:")
+
+
+def _live_qualified(title: str, artist: str = "") -> bool:
+    """True when the title says this is a concert recording of some other song."""
+    from plex_utils import looks_live
+    clean = _studio_title(title, artist)
+    return bool(clean) and looks_live(title) and _normalize(clean) != _normalize(title)
+
+
+def _lookup_studio_mbid(artist: str, title: str) -> Optional[str]:
+    """
+    The id of the studio recording of this song, asked of MusicBrainz afresh
+    (the cache may hold a concert recording from an older, looser lookup); the
+    answer replaces the cached entry. "" when MusicBrainz has no studio
+    recording of it, None when MusicBrainz could not be reached.
+    """
+    recs = _mb_search(f'recording:"{title}" AND artist:"{artist}" AND NOT secondarytype:live')
+    if recs is None:
+        mb_stats["unreachable"] += 1
+        return None
+    mbid = _pick_recording(recs, artist, title, exact_only=True, studio_only=True)
+    if not mbid:
+        loose = _mb_search(f'{title} {artist}')
+        if loose is None:
+            mb_stats["unreachable"] += 1
+            return None
+        mbid = _pick_recording(loose, artist, title, exact_only=True, studio_only=True)
+    _mb_cache[(_normalize(artist), _normalize(title))] = mbid
+    return mbid
+
+
+def _substitute_live(tracks: list) -> Tuple[list, list, list]:
+    """
+    Replace every Plex track whose title or file name says it is a concert
+    recording by the studio recording of the same song (M16), so ListenBrainz
+    gets the track the user meant and the app can download it.
+    Returns (tracks to sync, replaced tracks, live tracks left alone because no
+    studio recording was found or MusicBrainz was unreachable). A replaced
+    track carries the studio id in "mbid", the clean title in "title" and the
+    original title in "live_title".
+    """
+    out, replaced, unresolved = [], [], []
+    for t in tracks:
+        artist, title = t.get("artist", ""), t.get("title", "")
+        stem = os.path.splitext(os.path.basename(t.get("file") or ""))[0]
+        if _live_qualified(title, artist):
+            clean = _studio_title(title, artist)
+        elif stem and _live_qualified(stem, artist):
+            clean = title if not _live_qualified(title) else _studio_title(stem, artist)
+        else:
+            out.append(t)
+            continue
+        studio = _lookup_studio_mbid(artist, clean)
+        if studio:
+            fixed = dict(t, mbid=studio, title=clean, live_title=title)
+            out.append(fixed)
+            replaced.append(fixed)
+            logging.info(f"[LB] Live recording '{artist} - {title}' stands for the studio track "
+                         f"'{artist} - {clean}' ({studio})")
+        else:
+            unresolved.append(t)
+            logging.warning(f"[LB] Live recording '{artist} - {title}': "
+                            + ("MusicBrainz unreachable, left as is this time" if studio is None
+                               else f"no studio recording of '{artist} - {clean}' on MusicBrainz, left as is"))
+    return out, replaced, unresolved
+
+
+def _delete_live_files(replaced: list, music_path: str, plex_music_path: str, dry_run: bool) -> int:
+    """Delete the local files of replaced live tracks, so the app downloads the studio recording."""
+    deleted = 0
+    for t in replaced:
+        plex_file = t.get("file") or ""
+        path = _local_path(plex_file, music_path, plex_music_path)
+        if not path or not os.path.isfile(path):
+            logging.warning(f"[LB] Cannot delete live file for '{t.get('artist')} - {t.get('live_title')}': "
+                            f"'{plex_file or '(no file known)'}' is not reachable from here (set MUSIC_PATH/PLEX_MUSIC_PATH)")
+            continue
+        if dry_run:
+            logging.info(f"[LB][DRY-RUN] Would delete live file '{path}'")
+            deleted += 1
+            continue
+        try:
+            os.remove(path)
+            deleted += 1
+            logging.info(f"[LB] Deleted live file '{path}'")
+        except OSError as exc:
+            logging.warning(f"[LB] Could not delete '{path}': {exc}")
+    return deleted
 
 
 def _words(artist: str, title: str) -> set:
@@ -562,7 +754,7 @@ def _load_plex_playlists(plex, music_path: str = "", plex_music_path: str = "") 
                 tagged += bool(mbid)
                 untagged += not mbid
                 tracks.append({"title": t.title, "artist": getattr(t, "grandparentTitle", None) or "Unknown Artist",
-                               "mbid": mbid})
+                               "mbid": mbid, "file": _plex_track_file(t)})
             if tracks:
                 playlists.append({"title": pl.title, "items": tracks})
     except Exception as exc:
@@ -582,7 +774,8 @@ _LB_SYNC_EXCLUDED = {"Discover Weekly", "Release Radar"}
 
 def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: str, mb_cache_file: str = "",
                          unmatched_file: str = "", remove_extra: bool = False, dry_run: bool = False,
-                         music_path: str = "", plex_music_path: str = "", only: Optional[Set[str]] = None) -> dict:
+                         music_path: str = "", plex_music_path: str = "", only: Optional[Set[str]] = None,
+                         delete_live: bool = False) -> dict:
     """
     Sync Plex playlists (from JSON + live Plex) to ListenBrainz.
     Creates missing playlists and adds missing tracks to existing ones.
@@ -595,6 +788,11 @@ def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: 
     playlist, making Plex the source of truth (the app's cycle never does this;
     tools/scripts/sync_playlists_to_lb.py does). dry_run only reports.
     only: restrict to these playlist titles.
+    A Plex track whose title or file name says it is a concert recording is
+    synced as the studio recording of that song (M16); a cached concert id is
+    replaced. With delete_live=True its local file is deleted once the studio
+    recording is on ListenBrainz, so the app downloads the studio track; when
+    no studio recording exists the track is left alone.
     Playlists in _LB_SYNC_EXCLUDED are never synced.
     Returns a summary dict with created/updated/skipped/errors counts.
     """
@@ -624,10 +822,13 @@ def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: 
         return {"created": 0, "updated": 0, "skipped": 0, "errors": 1, "added": 0, "removed": 0, "unreachable": 0}
 
     created = updated = skipped = errors = added_total = removed_total = unidentified_total = 0
+    live_total = deleted_total = 0
 
     for pl in merged:
         name = pl["title"]
-        tracks = pl["items"]
+        tracks, live_fixed, live_unresolved = _substitute_live(pl["items"])
+        live_total += len(live_fixed)
+        live_done = []  # replaced live tracks whose studio recording is on ListenBrainz now
         try:
             if name in existing:
                 mbid = existing[name]
@@ -637,7 +838,9 @@ def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: 
                 lb_mbid_set = {t["mbid"] for t in lb_tracks if t["mbid"]}
                 lb_name_set = {(_normalize(t["creator"]), _normalize(t["title"])) for t in lb_tracks}
 
-                missing, want_mbids, want_names_without_id, unidentified = [], set(), set(), []
+                missing, want_mbids, want_names_without_id, unidentified = [], set(), set(), list(live_unresolved)
+                want_names_without_id.update((_normalize(t.get("artist", "")), _normalize(t.get("title", "")))
+                                             for t in live_unresolved)
                 for t in tracks:
                     track_mbid = _track_mbid(t)
                     name_key = (_normalize(t.get("artist", "")), _normalize(t.get("title", "")))
@@ -691,6 +894,8 @@ def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: 
                         pl_unmatched = []
                         added, skipped_tracks = add_tracks_to_lb_playlist(mbid, lb_token, missing, unmatched_out=pl_unmatched)
                         _save_unmatched(unmatched_file, name, pl_unmatched)
+                pushed = added == len(missing) - skipped_tracks
+                live_done = [t for t in live_fixed if t["mbid"] in lb_mbid_set or (pushed and t in missing)]
                 if missing or extra:
                     logging.info(f"{tag} Updated '{name}': {added} added, {len(extra)} removed"
                                  + (f", {skipped_tracks} skipped (no MBID)" if skipped_tracks else ""))
@@ -705,6 +910,7 @@ def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: 
                     logging.info(f"{tag} Would create '{name}' with {len(tracks)} track(s)")
                     created += 1
                     added_total += len(tracks)
+                    live_done = live_fixed
                     continue
                 mbid = create_lb_playlist(lb_token, name)
                 if not mbid:
@@ -718,12 +924,19 @@ def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: 
                 logging.info(f"[LB] Created '{name}': {matched} added, {skipped_tracks} skipped (no MBID)")
                 created += 1
                 added_total += matched
+                if matched == len(tracks) - skipped_tracks:
+                    live_done = live_fixed
         except Exception as exc:
             logging.error(f"[LB] Error processing playlist '{name}': {exc}")
             errors += 1
+        finally:
+            if delete_live and live_done:
+                deleted_total += _delete_live_files(live_done, music_path, plex_music_path, dry_run)
 
     logging.info(f"{tag} Sync done - created: {created}, updated: {updated}, unchanged: {skipped}, errors: {errors}, "
                  f"tracks added: {added_total}, removed: {removed_total}"
+                 + (f", live recordings replaced by the studio track: {live_total}" if live_total else "")
+                 + (f", live files deleted: {deleted_total}" if deleted_total else "")
                  + _unreachable_note(mb_stats["unreachable"]))
     if unidentified_total:
         logging.warning(f"[LB] {unidentified_total} Plex track(s) in existing playlists have no MusicBrainz id and no exact "
@@ -731,6 +944,7 @@ def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: 
                         "entries that look like them were kept. Run tools/scripts/sanitize_tracks.py on those files.")
     return {"created": created, "updated": updated, "skipped": skipped, "errors": errors,
             "added": added_total, "removed": removed_total, "unidentified": unidentified_total,
+            "live_replaced": live_total, "live_deleted": deleted_total,
             "unreachable": mb_stats["unreachable"]}
 
 

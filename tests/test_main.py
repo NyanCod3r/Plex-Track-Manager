@@ -151,7 +151,7 @@ class TestEnsureLocalFilesByMbid(unittest.TestCase):
 
         mock_tag.assert_called_once_with(
             "/tmp/music/PL/Artist/Album/Artist - Track.flac",
-            {"musicbrainz_trackid": "rec-1", "musicbrainz_artistid": "art-1"})
+            {"musicbrainz_trackid": "rec-1", "musicbrainz_artistid": "art-1"}, "Track")
 
     @patch("plex_utils.download_track")
     @patch("plex_utils.find_and_rename_track_by_tag", return_value=False)
@@ -709,6 +709,36 @@ class TestSanitizerParity(unittest.TestCase):
         self.assertEqual(stats["flagged"], 1)
         self.assertEqual(stats["applied"], 0)
 
+    def test_label_tag_does_not_trigger(self):
+        """'Rhino' as the record label (organization tag) is not YouTube junk."""
+        san = self._sanitizer()
+        tags = {"title": ["A Real Indication"], "artist": ["Angelo Badalamenti"], "organization": ["Rhino"]}
+        self.assertEqual(san.find_triggers("/m/Angelo Badalamenti - A Real Indication.mp3", tags), [])
+        tags["purl"] = ["https://www.youtube.com/watch?v=x"]
+        self.assertEqual(san.find_triggers("/m/x.mp3", tags), [("youtube", "tag 'purl'")])
+
+    def test_already_clean_file_is_not_rewritten(self):
+        """A file that already carries the sanitizer's result is counted as clean, not applied again."""
+        san = self._sanitizer()
+        mbid = "3b4db0b0-dbfc-456b-8edb-3f371135238c"
+        tags = {"title": ["Pt. 1"], "artist": ["Band"], "albumartist": ["Band"], "album": ["Album"],
+                "musicbrainz_trackid": [mbid]}
+        canon = {"artist": "Band", "title": "Pt. 1", "mbid": mbid, "artist_id": "", "options": []}
+        stats = {"applied": 0, "preview": 0, "skipped": 0, "flagged": 0, "unreadable": 0, "errors": 0,
+                 "mb_failed": 0, "clean": 0}
+        path = "/m/PL/Band/Album/Band - Pt. 1.flac"
+        with patch.object(san, "read_tags", return_value=tags), \
+             patch.object(san, "canonical_metadata", return_value=canon), \
+             patch.object(san, "write_tags", side_effect=AssertionError("must not retag")), \
+             patch("sys.stdout"):
+            self.assertIsNone(san.process_track(path, "/m", "artist_album", True, True, stats))
+        self.assertEqual((stats["clean"], stats["applied"]), (1, 0))
+        # the same file with the YouTube URL still in it is not clean
+        self.assertFalse(san.already_clean(path, path, dict(tags, purl=["https://youtu.be/x"]),
+                                           "Band", "Pt. 1", "Album", {"musicbrainz_trackid": mbid}))
+        self.assertFalse(san.already_clean(path, path, dict(tags, musicbrainz_trackid=[]),
+                                           "Band", "Pt. 1", "Album", {"musicbrainz_trackid": mbid}))
+
     def test_sanitize_functions_match(self):
         import plex_utils
 
@@ -946,7 +976,8 @@ class TestPlaylistSyncRectify(unittest.TestCase):
              patch("listenbrainz_utils.os.path.isfile", return_value=True):
             out = lb._load_plex_playlists(plex, "/music", "/Volume3/Archive/Music")
         read.assert_called_once_with("/music/Metal/Metallica/MOP/Metallica - Orion.flac")
-        self.assertEqual(out, [{"title": "Metal", "items": [{"title": "Orion", "artist": "Metallica", "mbid": "rec-orion"}]}])
+        self.assertEqual(out, [{"title": "Metal", "items": [{"title": "Orion", "artist": "Metallica", "mbid": "rec-orion",
+                                                            "file": "/Volume3/Archive/Music/Metal/Metallica/MOP/Metallica - Orion.flac"}]}])
 
 
 class TestListenBrainzReplacements(unittest.TestCase):
@@ -1040,3 +1071,185 @@ class TestListenBrainzReplacements(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class TestLiveRecordingRecovery(unittest.TestCase):
+    """M16 in the Plex -> ListenBrainz sync: a live recording stands for its studio track, then its file goes."""
+
+    def setUp(self):
+        import listenbrainz_utils as lb
+        self.lb = lb
+        lb._mb_cache.clear()
+
+    def test_studio_title(self):
+        cases = {
+            "Orion (Turin, Italy - February 10, 2018)": "Orion",
+            "One - Live at Wembley 1992": "One",
+            "Metallica: Orion (Live)": "Orion",
+            "Enter Sandman (Live in Moscow 1991)": "Enter Sandman",
+            "Metallica - Orion - Live @ Wacken 2019": "Orion",
+            "Whiplash live at Donington 1985": "Whiplash",
+            "Live and Let Die": "Live and Let Die",
+            "Live Wire": "Live Wire",
+            "Orion": "Orion",
+        }
+        for title, expected in cases.items():
+            self.assertEqual(self.lb._studio_title(title, "Metallica"), expected, title)
+        self.assertTrue(self.lb._live_qualified("One - Live at Wembley 1992", "Metallica"))
+        for plain in ("Live and Let Die", "Live Wire", "Orion"):
+            self.assertFalse(self.lb._live_qualified(plain, "Metallica"), plain)
+
+    @staticmethod
+    def _rec(rid, title, secondary=(), disambiguation="", releases=True):
+        rec = {"id": rid, "title": title, "disambiguation": disambiguation,
+               "artist-credit": [{"name": "Metallica", "artist": {"name": "Metallica"}}]}
+        if releases:
+            rec["releases"] = [{"release-group": {"primary-type": "Album", "secondary-types": list(secondary)}}]
+        return rec
+
+    def test_pick_recording_prefers_studio_and_studio_only_refuses_live(self):
+        live = self._rec("rec-live", "Orion", secondary=["Live"])
+        studio = self._rec("rec-studio", "Orion")
+        titled = self._rec("rec-titled", "Orion (live)", releases=False)
+        self.assertTrue(self.lb._is_live_recording(live, "Orion"))
+        self.assertTrue(self.lb._is_live_recording(titled, "Orion"))
+        self.assertFalse(self.lb._is_live_recording(studio, "Orion"))
+        self.assertFalse(self.lb._is_live_recording(self._rec("x", "Live Wire"), "Live Wire"))
+        self.assertEqual(self.lb._pick_recording([live, studio], "Metallica", "Orion", exact_only=True), "rec-studio")
+        self.assertEqual(self.lb._pick_recording([live], "Metallica", "Orion", exact_only=True), "rec-live")
+        self.assertEqual(self.lb._pick_recording([live], "Metallica", "Orion", exact_only=True, studio_only=True), "")
+
+    RECS = [  # what MusicBrainz returns for Orion by Metallica, in its own order
+        {"id": "demo", "title": "Orion", "disambiguation": "1985-07 Master of Puppets demo",
+         "releases": [{"status": "Official", "release-group": {"primary-type": "Album", "secondary-types": ["Compilation"]}}]},
+        {"id": "album", "title": "Orion", "disambiguation": "",
+         "releases": [{"status": "Official", "release-group": {"primary-type": "Album", "secondary-types": []}}]},
+        {"id": "bootleg", "title": "Orion", "disambiguation": "bootleg edited version",
+         "releases": [{"status": "Official", "release-group": {"primary-type": "Album", "secondary-types": ["Compilation"]}}]},
+        {"id": "instrumental", "title": "Orion (instrumental)", "disambiguation": "",
+         "releases": [{"status": "Official", "release-group": {"primary-type": "Album", "secondary-types": ["Compilation"]}}]},
+        {"id": "live", "title": "Orion", "disambiguation": "",
+         "releases": [{"status": "Official", "release-group": {"primary-type": "Album", "secondary-types": ["Live"]}}]},
+    ]
+
+    def test_plain_album_version_outranks_demos_edits_and_variants(self):
+        recs = [dict(r, **{"artist-credit": [{"name": "Metallica", "artist": {"name": "Metallica"}}]}) for r in self.RECS]
+        self.assertEqual(self.lb._pick_recording(recs, "Metallica", "Orion", exact_only=True), "album")
+        ranks = {r["id"]: self.lb._recording_rank(r, "Orion") for r in recs}
+        self.assertGreater(ranks["album"], max(v for k, v in ranks.items() if k != "album"))
+        self.assertLess(ranks["instrumental"], ranks["demo"])  # a different title is worse than a demo of this one
+        # the sanitizer ranks and picks the same way
+        san = TestSanitizerParity._sanitizer(self)
+        self.assertEqual({r["id"]: san._recording_rank(r, "Orion") for r in recs}, ranks)
+        self.assertEqual(san._pick_recording(recs, "", "Orion")["id"], "album")
+        self.assertEqual([san._is_live_recording(r, "Orion") for r in recs], [self.lb._is_live_recording(r, "Orion") for r in recs])
+
+    def test_strict_query_excludes_live_releases_unless_asked_for(self):
+        self.assertEqual(self.lb._strict_query("Metallica", "Orion"),
+                         'recording:"Orion" AND artist:"Metallica" AND NOT secondarytype:live')
+        self.assertEqual(self.lb._strict_query("Metallica", "Orion (Live)"), 'recording:"Orion (Live)" AND artist:"Metallica"')
+        self.assertEqual(self.lb._strict_query("AC/DC", "Live Wire"),  # a song called Live Wire still wants its studio recording
+                         'recording:"Live Wire" AND artist:"AC/DC" AND NOT secondarytype:live')
+
+    def test_studio_lookup_replaces_cached_concert_id(self):
+        self.lb._mb_cache[("metallica", "orion")] = "rec-live"
+        live = self._rec("rec-live", "Orion", secondary=["Live"])
+        studio = self._rec("rec-studio", "Orion")
+        with patch.object(self.lb, "_mb_search", return_value=[live, studio]):
+            self.assertEqual(self.lb._lookup_studio_mbid("Metallica", "Orion"), "rec-studio")
+        self.assertEqual(self.lb._mb_cache[("metallica", "orion")], "rec-studio")
+        self.assertEqual(self.lb._lookup_mbid("Metallica", "Orion"), "rec-studio")  # the fix is what the app sees now
+
+    def test_substitute_live_by_title_or_file_name_and_leaves_unresolved_alone(self):
+        tracks = [
+            {"title": "Orion (Turin, Italy - February 10, 2018)", "artist": "Metallica", "mbid": "rec-live", "file": "/music/a.flac"},
+            {"title": "One", "artist": "Metallica", "mbid": "", "file": "/music/Metallica - One (Live at Wembley 1992).flac"},
+            {"title": "Fade to Black (Live in Seattle 1989)", "artist": "Metallica", "mbid": "", "file": "/music/c.flac"},
+            {"title": "Live Wire", "artist": "AC/DC", "mbid": "rec-wire", "file": "/music/d.flac"},
+        ]
+        answers = {"Orion": "rec-orion", "One": "rec-one", "Fade to Black": ""}
+        with patch.object(self.lb, "_lookup_studio_mbid", side_effect=lambda a, t: answers[t]) as look:
+            out, replaced, unresolved = self.lb._substitute_live(tracks)
+        self.assertEqual([c.args for c in look.call_args_list],
+                         [("Metallica", "Orion"), ("Metallica", "One"), ("Metallica", "Fade to Black")])
+        self.assertEqual([(t["title"], t["mbid"]) for t in out], [("Orion", "rec-orion"), ("One", "rec-one"), ("Live Wire", "rec-wire")])
+        self.assertEqual([t["live_title"] for t in replaced], ["Orion (Turin, Italy - February 10, 2018)", "One"])
+        self.assertEqual([t["title"] for t in unresolved], ["Fade to Black (Live in Seattle 1989)"])
+
+    def _sync(self, music_dir, lb_tracks, add_result=(1, 0), **kwargs):
+        live_file = os.path.join(music_dir, "Metallica - Orion.flac")
+        with open(live_file, "wb") as fh:
+            fh.write(b"x")
+        plex = [{"title": "Metal", "items": [
+            {"title": "Orion (Turin, Italy - February 10, 2018)", "artist": "Metallica", "mbid": "", "file": "/music/Metallica - Orion.flac"},
+            {"title": "Fade to Black (Live in Seattle 1989)", "artist": "Metallica", "mbid": "", "file": "/music/Metallica - Fade to Black.flac"},
+            {"title": "Battery", "artist": "Metallica", "mbid": "rec-battery", "file": "/music/Metallica - Battery.flac"},
+        ]}]
+        answers = {"Orion": "rec-orion-studio", "Fade to Black": ""}
+        with patch("listenbrainz_utils._load_plex_playlists", return_value=plex), \
+             patch("listenbrainz_utils._load_json_playlists", return_value=[]), \
+             patch("listenbrainz_utils.get_lb_playlists", return_value=[{"title": "Metal", "mbid": "pl-1"}]), \
+             patch("listenbrainz_utils.get_lb_playlist_tracks", return_value=[dict(t) for t in lb_tracks]), \
+             patch("listenbrainz_utils._lookup_studio_mbid", side_effect=lambda a, t: answers[t]), \
+             patch("listenbrainz_utils._lookup_mbid", side_effect=AssertionError("live tracks must not use the plain lookup")), \
+             patch("listenbrainz_utils.add_tracks_to_lb_playlist", return_value=add_result) as add, \
+             patch("listenbrainz_utils.remove_track_from_lb_playlist") as remove, \
+             patch("listenbrainz_utils.time.sleep"):
+            summary = self.lb.sync_playlists_to_lb(MagicMock(), "", "tok", "user", music_path=music_dir,
+                                                   plex_music_path="/music", **kwargs)
+        return summary, add, remove, live_file
+
+    LB = [
+        {"title": "Orion", "creator": "Metallica", "mbid": "rec-orion-live", "index": 0, "album": "", "duration": None},
+        {"title": "Fade to Black", "creator": "Metallica", "mbid": "rec-fade-live", "index": 1, "album": "", "duration": None},
+        {"title": "Battery", "creator": "Metallica", "mbid": "rec-battery", "index": 2, "album": "", "duration": None},
+    ]
+
+    def test_rectifier_adds_studio_removes_live_entry_and_deletes_file(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            summary, add, remove, live_file = self._sync(d, self.LB, remove_extra=True, delete_live=True)
+            self.assertEqual([(t["title"], t["mbid"]) for t in add.call_args.args[2]], [("Orion", "rec-orion-studio")])
+            # the concert recording of Orion goes; Fade to Black (no studio recording found) is left alone
+            self.assertEqual([c.args[2] for c in remove.call_args_list], [0])
+            self.assertFalse(os.path.exists(live_file))
+        self.assertEqual((summary["live_replaced"], summary["live_deleted"], summary["added"], summary["removed"]), (1, 1, 1, 1))
+
+    def test_dry_run_and_keep_live_do_not_delete(self):
+        import tempfile
+        for kwargs in ({"remove_extra": True, "delete_live": True, "dry_run": True}, {"remove_extra": True}):
+            with tempfile.TemporaryDirectory() as d:
+                summary, add, remove, live_file = self._sync(d, self.LB, **kwargs)
+                self.assertTrue(os.path.exists(live_file), kwargs)
+                remove.assert_not_called() if kwargs.get("dry_run") else remove.assert_called()
+            self.assertEqual(summary["live_replaced"], 1, kwargs)
+            self.assertEqual(summary["live_deleted"], 1 if kwargs.get("dry_run") else 0, kwargs)
+
+    def test_file_not_deleted_when_push_failed(self):
+        import tempfile
+        lb_tracks = [t for t in self.LB if t["title"] != "Orion"]
+        with tempfile.TemporaryDirectory() as d:
+            summary, _, _, live_file = self._sync(d, lb_tracks, add_result=(0, 0), delete_live=True)
+            self.assertTrue(os.path.exists(live_file))
+        self.assertEqual(summary["live_deleted"], 0)
+
+
+class TestEnsureMbidTagRefusesLiveFile(unittest.TestCase):
+    class FakeAudio(dict):
+        saved = False
+
+        def save(self):
+            self.saved = True
+
+    @patch("plex_utils.os.path.isfile", return_value=True)
+    @patch("plex_utils.register_file_mbid")
+    def test_live_title_is_not_given_the_studio_id(self, register, _isfile):
+        import plex_utils
+        audio = self.FakeAudio({"title": ["Metallica: Orion (Turin, Italy - February 10, 2018)"]})
+        with patch("plex_utils.mutagen.File", return_value=audio):
+            self.assertFalse(plex_utils.ensure_mbid_tag("/m/Metallica - Orion.flac", {"musicbrainz_trackid": "rec-orion"}, "Orion"))
+        self.assertFalse(audio.saved)
+        register.assert_not_called()
+        clean = self.FakeAudio({"title": ["Orion"]})
+        with patch("plex_utils.mutagen.File", return_value=clean):
+            self.assertTrue(plex_utils.ensure_mbid_tag("/m/Metallica - Orion.flac", {"musicbrainz_trackid": "rec-orion"}, "Orion"))
+        self.assertEqual(clean["musicbrainz_trackid"], "rec-orion")
