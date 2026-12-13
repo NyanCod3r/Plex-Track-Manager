@@ -134,11 +134,10 @@ def _lb_headers(lb_token: str) -> dict:
 
 
 def _normalize(text: str) -> str:
+    """Lower-case words only: punctuation goes, typographic or not ("Surfin’ Bird" == "Surfin' Bird")."""
     if not text:
         return ""
-    t = text.lower()
-    for ch in '/\\-_.,:;()\'"[]':
-        t = t.replace(ch, "")
+    t = re.sub(r"[^\w\s]+", "", str(text).lower().replace("_", ""))
     return " ".join(t.split())
 
 
@@ -745,31 +744,122 @@ def _plex_track_file(track) -> str:
         return ""
 
 
-plex_load_stats = {"tagged": 0, "untagged": 0, "unreachable": 0}  # filled by _load_plex_playlists
+plex_load_stats = {"tagged": 0, "untagged": 0, "unreachable": 0, "read": 0}  # filled by _load_plex_playlists
 
 
 def _no_id_reason(track: dict, music_path: str) -> str:
     """Why a Plex track has no recording id, for the log."""
-    if not music_path:
-        return "no exact MusicBrainz match by name; set MUSIC_PATH so the id is read from the file"
-    if not track.get("local"):
-        return "file not readable from here so its id tag was not read, and no exact MusicBrainz match by name"
+    if not track.get("file"):
+        return "listed only in the playlists JSON, not in Plex, and no exact MusicBrainz match by name"
+    if not track.get("tag_read"):
+        return "file not readable, neither on disk nor through Plex, and no exact MusicBrainz match by name"
     return "no MusicBrainz id in the file and no exact match by name; run sanitize_tracks.py on it"
 
 
-def _load_plex_playlists(plex, music_path: str = "", plex_music_path: str = "") -> list:
+# Byte ranges tried when reading a file's tags through Plex: FLAC and ID3 tags
+# sit at the start of the file; a big embedded picture pushes them further.
+_PLEX_TAG_RANGES = (64 * 1024, 1024 * 1024, 8 * 1024 * 1024)
+
+
+def _mbid_from_bytes(data: bytes, ext: str) -> Tuple[str, bool]:
     """
-    Every Plex playlist as {title, items: [{title, artist, mbid}]}. The mbid is
-    the recording id in the file's musicbrainz_trackid tag (written by the app
-    on download and by sanitize_tracks.py), read when the file is reachable
-    from here; "" otherwise, in which case a MusicBrainz name lookup is used.
+    (recording id, complete) from the first bytes of an audio file. complete is
+    False when the tags did not fit in data (more bytes are needed); an MP3
+    with no ID3 tag at all is complete with "".
+    """
+    import io
+    import mutagen.flac
+    import mutagen.easyid3
+    import mutagen.id3
+    try:
+        if ext == ".flac":
+            tags = mutagen.flac.FLAC(io.BytesIO(data)).tags or {}
+        else:
+            try:
+                tags = mutagen.easyid3.EasyID3(io.BytesIO(data))
+            except mutagen.id3.ID3NoHeaderError:
+                return "", True
+        return str((tags.get("musicbrainz_trackid") or [""])[0]).strip(), True
+    except Exception:
+        return "", False
+
+
+def _read_mbid_via_plex(plex, track, cache: dict) -> Tuple[str, bool]:
+    """
+    The musicbrainz_trackid of a track's file, read through the Plex server
+    with a ranged download of the file's first bytes: for a machine that
+    reaches Plex but has no copy of the music. (id, read ok); cached by the
+    file's Plex key and size.
+    """
+    try:
+        part = track.media[0].parts[0]
+    except Exception:
+        return "", False
+    key = f"{part.key}|{getattr(part, 'size', '')}"
+    if key in cache:
+        return cache[key], True
+    ext = os.path.splitext(part.file or "")[1].lower()
+    url = plex.url(part.key, includeToken=True)
+    for size in _PLEX_TAG_RANGES:
+        try:
+            resp = plex._session.get(url, headers={"Range": f"bytes=0-{size - 1}"}, timeout=60)
+        except requests.RequestException as exc:
+            logging.debug(f"[LB] Plex did not serve '{part.file}': {exc}")
+            return "", False
+        if resp.status_code not in (200, 206):
+            logging.debug(f"[LB] Plex answered {resp.status_code} for '{part.file}'")
+            return "", False
+        mbid, complete = _mbid_from_bytes(resp.content, ext)
+        if complete or len(resp.content) < size:
+            cache[key] = mbid
+            return mbid, True
+    return "", False
+
+
+def _load_tag_cache(path: str) -> dict:
+    if not path or not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_tag_cache(path: str, cache: dict) -> None:
+    if not path:
+        return
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(cache, fh)
+        os.replace(tmp, path)
+    except OSError as exc:
+        logging.warning(f"[LB] Could not save the Plex tag cache '{path}': {exc}")
+
+
+def _load_plex_playlists(plex, music_path: str = "", plex_music_path: str = "", tag_cache_file: str = "",
+                         only: Optional[Set[str]] = None) -> list:
+    """
+    Every Plex playlist as {title, items: [{title, artist, mbid, ...}]}. The
+    mbid is the recording id in the file's musicbrainz_trackid tag (written by
+    the app on download and by sanitize_tracks.py), read from the file when it
+    is reachable from here, else through the Plex server (first bytes of the
+    file, cached in tag_cache_file); "" when the file has none or could not be
+    read at all, in which case a MusicBrainz name lookup is used.
     """
     playlists = []
     from plex_utils import _read_file_mbid
-    tagged = untagged = unreachable = 0
+    tagged = untagged = unreachable = from_disk = via_plex = 0
     sample_plex_file = ""
+    tag_cache = _load_tag_cache(tag_cache_file)
+    cached_before = len(tag_cache)
     try:
         for pl in plex.playlists():
+            if only is not None and pl.title not in only:
+                continue  # do not read tags for playlists that are not synced
             try:
                 items = pl.items()
             except Exception:
@@ -780,32 +870,45 @@ def _load_plex_playlists(plex, music_path: str = "", plex_music_path: str = "") 
                     continue
                 mbid = ""
                 local = ""
+                read_ok = False
                 plex_file = _plex_track_file(t)
                 if music_path:
                     path = _local_path(plex_file, music_path, plex_music_path)
                     if path and os.path.isfile(path):
                         local = path
                         mbid = _read_file_mbid(path)
+                        read_ok = True
+                        from_disk += 1
+                if not read_ok:
+                    mbid, read_ok = _read_mbid_via_plex(plex, t, tag_cache)
+                    if read_ok:
+                        via_plex += 1
+                        if (via_plex - (len(tag_cache) - cached_before)) == 0 and via_plex % 500 == 0:
+                            logging.info(f"[LB] Reading file tags through Plex: {via_plex} so far")
                     else:
                         unreachable += 1
                         sample_plex_file = sample_plex_file or plex_file
                 tagged += bool(mbid)
                 untagged += not mbid
                 tracks.append({"title": t.title, "artist": getattr(t, "grandparentTitle", None) or "Unknown Artist",
-                               "mbid": mbid, "file": plex_file, "local": local,
+                               "mbid": mbid, "file": plex_file, "local": local, "tag_read": read_ok,
                                "rating_key": getattr(t, "ratingKey", None)})
             if tracks:
                 playlists.append({"title": pl.title, "items": tracks})
     except Exception as exc:
         logging.warning(f"[LB] Could not load playlists from Plex: {exc}")
-    plex_load_stats.update(tagged=tagged, untagged=untagged, unreachable=unreachable)
-    if music_path and (tagged or untagged):
+    if len(tag_cache) != cached_before:
+        _save_tag_cache(tag_cache_file, tag_cache)
+    plex_load_stats.update(tagged=tagged, untagged=untagged, unreachable=unreachable,
+                           read=from_disk + via_plex)
+    if tagged or untagged:
         logging.info(f"[LB] Plex playlist tracks: {tagged} with a MusicBrainz id in their file tags, "
-                     f"{untagged} resolved by name lookup")
-        if unreachable and not tagged:
-            logging.warning(f"[LB] None of the {unreachable} Plex files exist under MUSIC_PATH '{music_path}' "
-                            f"(Plex reports them as e.g. '{sample_plex_file}'). Set PLEX_MUSIC_PATH to the music "
-                            "folder as Plex sees it, or run where the files are, so their ids can be read.")
+                     f"{untagged} without one (name lookup); tags read from {from_disk} files on disk and "
+                     f"{via_plex} through Plex, {unreachable} unreadable")
+        if unreachable and not (from_disk or via_plex):
+            logging.warning(f"[LB] None of the {unreachable} Plex files could be read, neither under MUSIC_PATH "
+                            f"'{music_path}' nor through the Plex server (Plex reports them as e.g. "
+                            f"'{sample_plex_file}'). Check PLEX_MUSIC_PATH, or that this Plex token may download files.")
     return playlists
 
 
@@ -815,15 +918,16 @@ _LB_SYNC_EXCLUDED = {"Discover Weekly", "Release Radar"}
 def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: str, mb_cache_file: str = "",
                          unmatched_file: str = "", remove_extra: bool = False, dry_run: bool = False,
                          music_path: str = "", plex_music_path: str = "", only: Optional[Set[str]] = None,
-                         delete_live: bool = False) -> dict:
+                         delete_live: bool = False, tag_cache_file: str = "") -> dict:
     """
     Sync Plex playlists (from JSON + live Plex) to ListenBrainz.
     Creates missing playlists and adds missing tracks to existing ones.
     Compares by MusicBrainz recording MBID to avoid duplicates regardless of
     how the artist name is stored in LB (e.g. Spotify imports use canonical MB names).
-    The id comes from the file's own tag when music_path lets this process
-    read the files (plex_music_path maps Plex's paths to local ones), else
-    from a MusicBrainz name lookup.
+    The id comes from the file's own tag: read from disk when music_path lets
+    this process reach the files (plex_music_path maps Plex's paths to local
+    ones), else through the Plex server (cached in tag_cache_file); a file
+    without an id falls back to a MusicBrainz name lookup.
     remove_extra=True also removes ListenBrainz tracks that are not in the Plex
     playlist, making Plex the source of truth (the app's cycle never does this;
     tools/scripts/sync_playlists_to_lb.py does). dry_run only reports.
@@ -840,11 +944,10 @@ def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: 
     reset_mb_stats()
 
     json_playlists = _load_json_playlists(plex_json_path)
-    plex_playlists = _load_plex_playlists(plex, music_path, plex_music_path)
-    if remove_extra and music_path and plex_load_stats["unreachable"] and not plex_load_stats["tagged"]:
-        logging.error("[LB] Not removing anything from ListenBrainz: none of the Plex files could be read from here, "
-                      "so no id is certain. Fix MUSIC_PATH/PLEX_MUSIC_PATH or run where the files are; "
-                      "adding goes ahead.")
+    plex_playlists = _load_plex_playlists(plex, music_path, plex_music_path, tag_cache_file, only)
+    if remove_extra and plex_load_stats["unreachable"] and not plex_load_stats["read"]:
+        logging.error("[LB] Not removing anything from ListenBrainz: not one Plex file could be read, on disk or "
+                      "through Plex, so no id is certain. Adding goes ahead.")
         remove_extra = False
     merged = _merge_playlists(json_playlists, plex_playlists)
     merged = [pl for pl in merged if pl["title"] not in _LB_SYNC_EXCLUDED and (not only or pl["title"] in only)]

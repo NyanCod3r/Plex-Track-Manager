@@ -29,9 +29,14 @@ Environment variables (same as the app):
     LISTENBRAINZ_TOKEN, LISTENBRAINZ_USERNAME - required
     MUSIC_PATH            - where the music files are, to read their MusicBrainz ids
     PLEX_MUSIC_PATH       - the same folder as Plex sees it, when the two differ
-    PLEX_PLAYLISTS_JSON   - optional extra playlists file (default: <repo>/src/plex_playlists.json)
+    PLEX_PLAYLISTS_JSON   - optional extra playlists file; unused unless set (Plex is the source of truth)
     MB_CACHE_FILE         - MusicBrainz ID cache; reuse the app's /data file to skip lookups
     UNMATCHED_TRACKS_JSON - where tracks with no MusicBrainz match are written (optional)
+    PLEX_TAG_CACHE        - where ids read through Plex are remembered
+                            (default ~/.cache/plex-track-manager/plex_tags.json)
+
+Without the music mounted here, each file's id tag is read through the Plex
+server: the first 64 KB of the file, one small request per track, once.
 
 A Plex track whose title or file name says it is a concert recording ("Orion
 (Turin, Italy - February 10, 2018)", "One - Live at Wembley") is put on
@@ -80,17 +85,19 @@ def main():
     if missing:
         parser.error("set " + ", ".join(missing))
 
-    plex_json = os.environ.get("PLEX_PLAYLISTS_JSON") or os.path.join(REPO_ROOT, "src", "plex_playlists.json")
+    # Plex is the source of truth here: the playlists JSON (a possibly stale export) is only used when asked for.
+    plex_json = os.environ.get("PLEX_PLAYLISTS_JSON", "")
+    if plex_json:
+        logging.info(f"Also syncing playlists from {plex_json}")
     mb_cache = os.environ.get("MB_CACHE_FILE", "")
     unmatched = os.environ.get("UNMATCHED_TRACKS_JSON", "")
     music_path = os.environ.get("MUSIC_PATH", "")
     plex_music_path = os.environ.get("PLEX_MUSIC_PATH", "")
-    if not music_path:
-        logging.warning("MUSIC_PATH not set: MusicBrainz ids are looked up by name instead of read from the files")
-    elif not os.path.isdir(music_path):
-        logging.warning(f"MUSIC_PATH '{music_path}' is not a folder on this machine: no file tag can be read, ids are "
-                        "looked up by name and nothing is removed from ListenBrainz. Mount the music share here and "
-                        "point MUSIC_PATH at the mount (PLEX_MUSIC_PATH stays the path Plex sees, e.g. /music).")
+    tag_cache = os.environ.get("PLEX_TAG_CACHE") or os.path.expanduser("~/.cache/plex-track-manager/plex_tags.json")
+    if not music_path or not os.path.isdir(music_path):
+        logging.info(f"MUSIC_PATH {'not set' if not music_path else repr(music_path) + ' is not a folder here'}: "
+                     f"file tags are read through the Plex server instead (cached in {tag_cache})")
+        music_path = ""
 
     plex = PlexServer(plex_url, plex_token, timeout=30)
     summary = sync_playlists_to_lb(
@@ -98,7 +105,7 @@ def main():
         remove_extra=not args.no_remove, dry_run=args.dry_run,
         music_path=music_path, plex_music_path=plex_music_path,
         only=set(args.playlist) if args.playlist else None,
-        delete_live=not args.keep_live,
+        delete_live=not args.keep_live, tag_cache_file=tag_cache,
     )
     prefix = "would: " if args.dry_run else ""
     print(f"{prefix}created {summary['created']}, updated {summary['updated']}, unchanged {summary['skipped']}, "

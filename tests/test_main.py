@@ -975,12 +975,12 @@ class TestPlaylistSyncRectify(unittest.TestCase):
 
     def test_no_removal_when_no_file_could_be_read(self):
         import listenbrainz_utils as lb
-        lb.plex_load_stats.update(tagged=0, untagged=4, unreachable=4)
+        lb.plex_load_stats.update(tagged=0, untagged=4, unreachable=4, read=0)
         try:
             with patch("listenbrainz_utils._load_plex_playlists", side_effect=lambda *a, **k: [dict(p, items=[dict(i) for i in p["items"]]) for p in self.PLEX]):
                 summary, add, remove, _, _ = self._run(remove_extra=True, music_path="/nowhere")
         finally:
-            lb.plex_load_stats.update(tagged=0, untagged=0, unreachable=0)
+            lb.plex_load_stats.update(tagged=0, untagged=0, unreachable=0, read=0)
         remove.assert_not_called()
         add.assert_called_once()
         self.assertEqual(summary["removed"], 0)
@@ -989,6 +989,16 @@ class TestPlaylistSyncRectify(unittest.TestCase):
         summary, add, _, _, _ = self._run(only={"Other"})
         add.assert_not_called()
         self.assertEqual(summary["updated"], 0)
+
+    def test_typographic_punctuation_does_not_break_protection(self):
+        """'Ramones - Surfin’ Bird' on ListenBrainz is the unidentified Plex file 'Ramones - "Surfin' Bird" - Rocket to Russia'."""
+        import listenbrainz_utils as lb
+        self.assertEqual(lb._normalize("Surfin’ Bird"), lb._normalize("Surfin' Bird"))
+        self.assertEqual(lb._normalize("A+E Dept"), lb._normalize("A&E Dept"))
+        self.assertEqual(lb._normalize("AC/DC"), "acdc")
+        keeper = lb._protected_by_unidentified({"creator": "Ramones", "title": "Surfin’ Bird"},
+                                               [{"artist": "Ramones", "title": "Ramones - \"Surfin' Bird\" - Rocket to Russia"}])
+        self.assertIsNotNone(keeper)
 
     def test_merge_takes_file_id_over_json_entry(self):
         from listenbrainz_utils import _merge_playlists
@@ -1009,7 +1019,7 @@ class TestPlaylistSyncRectify(unittest.TestCase):
         self.assertEqual(out, [{"title": "Metal", "items": [{"title": "Orion", "artist": "Metallica", "mbid": "rec-orion",
                                                             "file": "/Volume3/Archive/Music/Metal/Metallica/MOP/Metallica - Orion.flac",
                                                             "local": "/music/Metal/Metallica/MOP/Metallica - Orion.flac",
-                                                            "rating_key": track.ratingKey}]}])
+                                                            "tag_read": True, "rating_key": track.ratingKey}]}])
 
 
 class TestListenBrainzReplacements(unittest.TestCase):
@@ -1281,6 +1291,87 @@ class TestLiveRecordingRecovery(unittest.TestCase):
             summary, _, _, live_file = self._sync(d, lb_tracks, add_result=(0, 0), delete_live=True)
             self.assertTrue(os.path.exists(live_file))
         self.assertEqual(summary["live_deleted"], 0)
+
+
+class TestTagsThroughPlex(unittest.TestCase):
+    """Without the music mounted, a file's id is read from its first bytes served by the Plex server."""
+
+    @staticmethod
+    def flac_bytes(mbid):
+        import struct
+        si = struct.pack(">HH", 4096, 4096) + b"\x00\x00\x00" * 2
+        si += ((44100 << 44) | (1 << 41) | (15 << 36) | 441000).to_bytes(8, "big") + b"\x00" * 16
+        vendor = b"test"
+        comments = [f"MUSICBRAINZ_TRACKID={mbid}".encode(), b"TITLE=Orion"]
+        vc = struct.pack("<I", len(vendor)) + vendor + struct.pack("<I", len(comments))
+        for c in comments:
+            vc += struct.pack("<I", len(c)) + c
+        return (b"fLaC" + bytes([0]) + len(si).to_bytes(3, "big") + si
+                + bytes([0x84]) + len(vc).to_bytes(3, "big") + vc + b"\xff\xf8" * 100)
+
+    def test_mbid_from_bytes(self):
+        import tempfile
+        import mutagen.id3
+        from mutagen.easyid3 import EasyID3
+        import listenbrainz_utils as lb
+        data = self.flac_bytes("rec-flac")
+        self.assertEqual(lb._mbid_from_bytes(data, ".flac"), ("rec-flac", True))
+        self.assertEqual(lb._mbid_from_bytes(data[:60], ".flac"), ("", False))  # tags cut off: fetch more
+        fd, path = tempfile.mkstemp(suffix=".mp3")
+        os.close(fd)
+        try:
+            mutagen.id3.ID3().save(path)
+            tags = EasyID3(path)
+            tags["musicbrainz_trackid"] = "rec-mp3"
+            tags.save(path)
+            with open(path, "rb") as fh:
+                mp3 = fh.read()
+        finally:
+            os.unlink(path)
+        self.assertEqual(lb._mbid_from_bytes(mp3, ".mp3"), ("rec-mp3", True))
+        self.assertEqual(lb._mbid_from_bytes(mp3[:20], ".mp3"), ("", False))
+        self.assertEqual(lb._mbid_from_bytes(b"\xff\xfb" * 100, ".mp3"), ("", True))  # no ID3 tag at all: no id
+
+    def _plex(self, data, status=206):
+        plex = MagicMock()
+        plex.url.side_effect = lambda key, includeToken=False: f"http://plex{key}?token"
+        plex._session.get.return_value = MagicMock(status_code=status, content=data)
+        return plex
+
+    def _track(self, file="/music/Metal/Metallica/MOP/Metallica - Orion.flac", key="/library/parts/7/1/file.flac"):
+        part = MagicMock(key=key, size=1234, file=file)
+        return MagicMock(media=[MagicMock(parts=[part])], ratingKey=42, title="Orion", grandparentTitle="Metallica", type="track")
+
+    def test_read_via_plex_uses_range_request_and_cache(self):
+        import listenbrainz_utils as lb
+        plex = self._plex(self.flac_bytes("rec-orion"))
+        cache = {}
+        self.assertEqual(lb._read_mbid_via_plex(plex, self._track(), cache), ("rec-orion", True))
+        self.assertEqual(plex._session.get.call_args.kwargs["headers"], {"Range": "bytes=0-65535"})
+        self.assertEqual(cache, {"/library/parts/7/1/file.flac|1234": "rec-orion"})
+        plex._session.get.reset_mock()
+        self.assertEqual(lb._read_mbid_via_plex(plex, self._track(), cache), ("rec-orion", True))
+        plex._session.get.assert_not_called()  # second time from the cache
+        # Plex refuses to serve the file: not read, nothing cached
+        denied = self._plex(b"", status=403)
+        self.assertEqual(lb._read_mbid_via_plex(denied, self._track(key="/library/parts/8/1/file.flac"), cache), ("", False))
+        self.assertNotIn("/library/parts/8/1/file.flac|1234", cache)
+
+    def test_load_plex_playlists_falls_back_to_plex_and_persists_cache(self):
+        import tempfile
+        import listenbrainz_utils as lb
+        plex = self._plex(self.flac_bytes("rec-orion"))
+        playlist = MagicMock(title="Metal")
+        playlist.items.return_value = [self._track()]
+        other = MagicMock(title="Jazz")
+        plex.playlists.return_value = [playlist, other]
+        with tempfile.TemporaryDirectory() as d:
+            cache_file = os.path.join(d, "plex_tags.json")
+            out = lb._load_plex_playlists(plex, "/nowhere", "/music", cache_file, only={"Metal"})
+            self.assertTrue(os.path.isfile(cache_file))
+        other.items.assert_not_called()  # playlists outside --playlist are not read
+        self.assertEqual([(t["mbid"], t["tag_read"], t["local"]) for t in out[0]["items"]], [("rec-orion", True, "")])
+        self.assertEqual((lb.plex_load_stats["read"], lb.plex_load_stats["tagged"], lb.plex_load_stats["unreachable"]), (1, 1, 0))
 
 
 class TestScanPlexFolders(unittest.TestCase):
