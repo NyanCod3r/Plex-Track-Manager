@@ -735,31 +735,78 @@ class TestSanitizerParity(unittest.TestCase):
             result = san.canonical_metadata("Rolling Stones", "Out Of Time", "Greatest Hits")
         self.assertEqual((result["artist"], result["mbid"]), ("The Rolling Stones", "oot"))
 
-    def test_repair_moves_numbered_tracks_back_with_their_artist(self):
+    def test_album_hint_never_picks_a_variant_over_the_exact_title(self):
+        san = self._sanitizer()
+        instrumental = {"id": "inst", "title": "Japan (instrumental)", "artist-credit": [{"name": "Tycho"}],
+                        "releases": [{"title": "Japan", "status": "Official", "release-group": {"title": "Japan", "primary-type": "Single"}}]}
+        plain = {"id": "plain", "title": "Japan", "artist-credit": [{"name": "Tycho"}],
+                 "releases": [{"title": "Weather", "status": "Official", "release-group": {"title": "Weather", "primary-type": "Album"}}]}
+        self.assertEqual(san._pick_recording([instrumental, plain], "Japan", "Japan")["id"], "plain")
+        self.assertEqual(san._pick_recording([instrumental], "Japan", "Japan")["id"], "inst")
+
+    def test_repair_recovers_the_artist_of_numbered_tracks(self):
         import importlib.util
         path = os.path.join(os.path.dirname(__file__), "..", "tools", "scripts", "repair_numbered_tracks.py")
         spec = importlib.util.spec_from_file_location("repair_numbered_tracks", path)
         repair = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(repair)
+        san = repair.san
         with tempfile.TemporaryDirectory() as root:
-            moved = os.path.join(root, "Lsd", "26", "Greatest Hits", "26 - Out Of Time.flac")
-            os.makedirs(os.path.dirname(moved))
-            open(moved, "wb").close()
-            original = os.path.join(root, "Lsd", "The Rolling Stones", "Rolling Stones - Greatest Hits (2001) [FLAC]", "26 - Out Of Time.flac")
+            def touch(*parts):
+                full = os.path.join(root, *parts)
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                open(full, "wb").close()
+                return full
+            # Plex still lists the old path of this ripped-album track (file gone)
+            stones = touch("Lsd", "26", "Greatest Hits", "26 - Out Of Time.flac")
+            # Plex knows another copy of this song, which exists on disk
+            funk = touch("Atmo", "04", "2020", "04 - Inside All The People.mp3")
+            twin = touch("Atmo", "Planet Funk", "2020", "Planet Funk - Inside All The People.flac")
+            # Plex knows nothing: MusicBrainz is asked for the title on the album
+            love = touch("Atmo", "05", "Blade Runner", "05 - Love Theme.mp3")
+            # Plex knows two artists with this title, neither on the album folder
+            japan = touch("Atmo", "03", "Nowhere", "03 - Japan.mp3")
+            # a real artist called 207 in a three-digit folder is not a track number
+            touch("Dark", "207", "Album", "207 - Gipsy Dub.mp3")
             tracks = [{"file": "/music/Lsd/The Rolling Stones/Rolling Stones - Greatest Hits (2001) [FLAC]/26 - Out Of Time.flac",
                        "artist": "The Rolling Stones", "album": "Greatest Hits", "title": "Out Of Time"},
-                      {"file": "/music/Dark.Dubstep/207/Album/207 - Gipsy Dub.mp3", "artist": "207", "album": "A", "title": "Gipsy Dub"}]
+                      {"file": "/music/Atmo/04/2020/04 - Inside All The People.mp3", "artist": "04", "album": "20:20", "title": "Inside All The People"},
+                      {"file": "/music/Atmo/Planet Funk/2020/Planet Funk - Inside All The People.flac", "artist": "Planet Funk", "album": "20:20", "title": "Inside All The People"},
+                      {"file": "/music/Atmo/Tycho/Japan/Tycho - Japan.mp3", "artist": "Tycho", "album": "Japan", "title": "Japan"},
+                      {"file": "/music/Dark/Plastician/Beg To Differ/Plastician - Japan.mp3", "artist": "Plastician", "album": "Beg to Differ", "title": "Japan"},
+                      {"file": "/music/Dark/207/Album/207 - Gipsy Dub.mp3", "artist": "207", "album": "A", "title": "Gipsy Dub"}]
+            vangelis = {"id": "lt", "title": "Love Theme", "artist-credit": [{"name": "Vangelis", "artist": {"name": "Vangelis", "id": "v"}}],
+                        "releases": [{"title": "Blade Runner", "release-group": {"id": "br", "title": "Blade Runner", "primary-type": "Album", "secondary-types": ["Soundtrack"]}}]}
+
+            def search(query, limit=10):
+                return [vangelis] if "Love Theme" in query else []
+
+            def read_tags(p):
+                return {"artist": [os.path.basename(p).split(" - ")[0]], "title": [repair.title_of(os.path.splitext(os.path.basename(p))[0])]}
+
             written = []
             with patch.object(repair, "plex_tracks", return_value=tracks), \
-                 patch.object(repair.san, "read_tags", return_value={"artist": ["26"], "title": ["Out Of Time"], "album": ["Greatest Hits"]}), \
-                 patch.object(repair.san, "write_tags", side_effect=lambda p, a, t, al, ids=None: written.append((a, t, al)) or True), \
+                 patch.object(san, "read_tags", side_effect=read_tags), \
+                 patch.object(san, "_search_recordings", side_effect=search), \
+                 patch.object(san, "write_tags", side_effect=lambda p, a, t, al, ids=None: written.append((a, t, al, ids)) or True), \
                  patch.dict(os.environ, {"PLEX_URL": "http://plex", "PLEX_TOKEN": "t"}):
+                san._canonical_cache.clear()
                 repair.main(["--root", root, "--plex-root", "/music"])  # dry run
-                self.assertTrue(os.path.exists(moved) and not os.path.exists(original) and not written)
-                repair.main(["--root", root, "--plex-root", "/music", "--apply"])
-            self.assertTrue(os.path.exists(original))
-            self.assertFalse(os.path.exists(os.path.join(root, "Lsd", "26")))
-            self.assertEqual(written, [("The Rolling Stones", "Out Of Time", "Greatest Hits")])
+                self.assertTrue(all(os.path.exists(p) for p in (stones, funk, love, japan)) and not written)
+                san._canonical_cache.clear()
+                repair.main(["--root", root, "--plex-root", "/music", "--apply", "--delete-duplicates"])
+            self.assertTrue(os.path.exists(os.path.join(root, "Lsd", "The Rolling Stones", "Greatest Hits", "The Rolling Stones - Out Of Time.flac")))
+            self.assertFalse(os.path.exists(funk), "the duplicate copy is deleted, not moved")
+            self.assertTrue(os.path.exists(twin))
+            self.assertTrue(os.path.exists(os.path.join(root, "Atmo", "Vangelis", "Blade Runner", "Vangelis - Love Theme.mp3")))
+            self.assertTrue(os.path.exists(japan), "an undetermined artist leaves the file alone")
+            self.assertTrue(os.path.exists(os.path.join(root, "Dark", "207", "Album", "207 - Gipsy Dub.mp3")))
+            for gone in ("26", "04", "05"):
+                self.assertFalse(os.path.exists(os.path.join(root, "Lsd" if gone == "26" else "Atmo", gone)))
+            self.assertEqual([(a, t, al) for a, t, al, _ in written],
+                             [("Vangelis", "Love Theme", "Blade Runner"),
+                              ("The Rolling Stones", "Out Of Time", "Greatest Hits")])
+            self.assertEqual(written[0][3]["musicbrainz_trackid"], "lt")
 
     def test_sanitizer_matches_a_qualified_title_to_the_plain_recording(self):
         san = self._sanitizer()

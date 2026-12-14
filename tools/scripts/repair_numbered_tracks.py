@@ -1,23 +1,37 @@
 #!/usr/bin/env python3
 """
-Undo one sanitizer mistake on ripped albums.
+Undo one sanitizer mistake on files named "<track number> - <title>".
 
-sanitize_tracks.py versions before 2026-12-13 read a file named
-"26 - Out Of Time.flac" as artist "26", title "Out Of Time": the artist tag
-was overwritten with the track number and the file moved to
-<playlist>/26/<album>/. Plex still lists the original path with the right
-artist, so this script moves every such file back and restores its artist
-tags from Plex. Then rerun sanitize_tracks.py, which handles these names now.
+sanitize_tracks.py versions before 2026-12-13 read "26 - Out Of Time.flac" as
+artist "26": the artist tag was overwritten with the number and the file moved
+to <playlist>/26/<album>/. This script finds every audio file that sits in such
+a numbered folder, works out its real artist, retags it (with the MusicBrainz
+ids when the recording is known) and moves it to
+<playlist>/<Artist>/<Album>/<Artist> - <Title>.ext, where the sanitizer puts
+files. The artist comes from, in this order:
 
-Run it on the machine that holds the music files, with PLEX_URL and
-PLEX_TOKEN set (the same values the app uses):
+  1. a real artist still present in the file's tags;
+  2. Plex: the entry Plex still holds for the file's old path (same file name
+     in the same playlist folder, file gone), or another copy of the song in
+     that playlist folder, on the same album when the album is known. The file
+     is then a duplicate of that copy: it is reported as such, and deleted
+     instead of moved with --delete-duplicates;
+  3. MusicBrainz: the recording with this title on the release the album
+     folder names.
 
-  python3 repair_numbered_tracks.py --root /volume1/music            # dry run, lists what it would do
-  python3 repair_numbered_tracks.py --root /volume1/music --apply
+A file whose artist cannot be determined is listed and left alone. Run it
+where the music files are. PLEX_URL and PLEX_TOKEN are optional but find far
+more:
 
---plex-root is the music folder as Plex sees it (default /music).
+  python3 repair_numbered_tracks.py                      # dry run, lists what it would do
+  python3 repair_numbered_tracks.py --apply
+  python3 repair_numbered_tracks.py --apply --delete-duplicates
+
+--root defaults to $MUSIC_PATH, --plex-root to $PLEX_MUSIC_PATH or /music (the
+music folder as Plex sees it).
 """
 import argparse
+import collections
 import os
 import sys
 
@@ -40,8 +54,11 @@ def plex_tracks(url, token):
             for media in t.get("Media", []):
                 for part in media.get("Part", []):
                     if part.get("file"):
+                        # the album artist, unless the album is a compilation: then the track's own
+                        album_artist, track_artist = t.get("grandparentTitle") or "", t.get("originalTitle") or ""
+                        various = san._folder_key(album_artist) in ("", "variousartists", "various")
                         yield {"file": part["file"], "title": t.get("title") or "", "album": t.get("parentTitle") or "",
-                               "artist": t.get("originalTitle") or t.get("grandparentTitle") or ""}
+                               "artist": track_artist if track_artist and various else album_artist or track_artist}
 
 
 def local_path(plex_file, plex_root, root):
@@ -51,72 +68,212 @@ def local_path(plex_file, plex_root, root):
     return ""
 
 
-def find_moved(root, playlist, number, title_part, ext):
-    """Files the sanitizer filed under <root>/<playlist>/<number>/ for this track."""
-    folder = os.path.join(root, playlist, san.sanitize_name(number) or number)
-    want = {san._folder_key(title_part)}
-    found = []
-    for dirpath, _, files in os.walk(folder):
-        for name in files:
-            stem, e = os.path.splitext(name)
-            if e.lower() != ext.lower() or " - " not in stem:
+def title_of(stem):
+    """'26 - Out Of Time' -> 'Out Of Time'; any other stem is returned whole."""
+    if " - " in stem:
+        number, rest = stem.split(" - ", 1)
+        if san.is_track_number(number.strip()):
+            return rest.strip()
+    return stem.strip()
+
+
+def numbered_files(root):
+    """
+    Audio files the sanitizer filed under a track number, with the playlist
+    folder they belong to and the album folder they sit in:
+      <root>/<playlist>/<NN>/[<album>/]file   root is the music folder
+      <root>/<NN>/[<album>/]file              root is one playlist folder
+    Yields (path, playlist_base, album_folder).
+    """
+    for dirpath, _, files in sorted(os.walk(root)):
+        rel = os.path.relpath(dirpath, root)
+        parts = [] if rel == "." else rel.split(os.sep)
+        if parts and san.is_track_number(parts[0]):
+            base, inner = root, parts[1:]
+        elif len(parts) >= 2 and san.is_track_number(parts[1]):
+            base, inner = os.path.join(root, parts[0]), parts[2:]
+        else:
+            continue
+        for name in sorted(files):
+            if name.lower().endswith(san.AUDIO_EXTS):
+                yield os.path.join(dirpath, name), base, (inner[-1] if inner else "")
+
+
+class PlexIndex:
+    """Plex's tracks by title, so a misfiled file can borrow the artist of the
+    entry Plex kept for its old path, or of another copy of the same song."""
+
+    def __init__(self, tracks, plex_root, root):
+        self.by_title = collections.defaultdict(list)
+        self.by_name = collections.defaultdict(list)
+        for t in tracks:
+            if not t["artist"] or san.is_track_number(t["artist"]):
                 continue
-            if san._folder_key(stem.split(" - ", 1)[1]) in want:
-                found.append(os.path.join(dirpath, name))
-    return found
+            t = dict(t, local=local_path(t["file"], plex_root, root))
+            if t["local"]:
+                self.by_name[os.path.basename(t["file"])].append(t)
+            if san._folder_key(t["title"]):
+                self.by_title[san._folder_key(t["title"])].append(t)
+
+    @staticmethod
+    def _one_artist(recs):
+        artists = {san._artist_key(t["artist"]): t for t in recs}
+        return next(iter(artists.values())) if len(artists) == 1 else None
+
+    def lookup(self, title, base, album_hint, this_file):
+        """(artist, album, existing copy or None, how) or None when Plex does not settle it."""
+        this_file, base = os.path.abspath(this_file), os.path.abspath(base) + os.sep
+
+        def in_playlist(t):
+            return bool(t["local"]) and os.path.abspath(t["local"]).startswith(base)
+
+        # The entry Plex kept for the file's old path: same name, same playlist, file gone.
+        ghosts = [t for t in self.by_name.get(os.path.basename(this_file), [])
+                  if in_playlist(t) and not os.path.exists(t["local"])]
+        pick = self._one_artist(ghosts)
+        if pick:
+            return pick["artist"], pick["album"], None, "Plex, the entry for the file's old path"
+
+        # Another copy of the song in this playlist, on the same album when one is known.
+        copies = [t for t in self.by_title.get(san._folder_key(title), [])
+                  if in_playlist(t) and os.path.abspath(t["local"]) != this_file and os.path.exists(t["local"])]
+        a_key = san._folder_key(san._bare_album(album_hint)) if album_hint else ""
+        on_album = [t for t in copies if a_key and san._folder_key(san._bare_album(t["album"])) == a_key]
+        pick = self._one_artist(on_album or copies)
+        if pick:
+            return copy_artist(pick), pick["album"], pick["local"], "Plex, another copy of the song"
+
+        # No copy of this very recording, but the same album in this playlist has a
+        # version of the song ("Japan (instrumental)" for "Japan"): same artist, no duplicate.
+        if a_key:
+            base_key = san._folder_key(san._bare_album(title))
+            versions = [t for ts in self.by_title.values() for t in ts
+                        if in_playlist(t) and os.path.exists(t["local"]) and os.path.abspath(t["local"]) != this_file
+                        and san._folder_key(san._bare_album(t["title"])) == base_key
+                        and san._folder_key(san._bare_album(t["album"])) == a_key]
+            pick = self._one_artist(versions)
+            if pick:
+                return copy_artist(pick), pick["album"], None, "Plex, another version of the song on this album"
+        return None
+
+
+def copy_artist(t):
+    """The artist of a copy Plex knows. A file the sanitizer laid out as
+    <Artist>/<Album>/<Artist> - <Title> says its artist twice; that beats Plex's
+    own idea (a label or a band member Plex matched the album to)."""
+    stem = os.path.splitext(os.path.basename(t["local"]))[0]
+    folder = os.path.basename(os.path.dirname(os.path.dirname(t["local"])))
+    if " - " in stem:
+        first = stem.split(" - ", 1)[0].strip()
+        if first and not san.is_track_number(first) and san._folder_key(first) == san._folder_key(folder):
+            return first
+    return t["artist"]
+
+
+def mb_artist(title, album):
+    """The one artist MusicBrainz credits for this title on this release, else None."""
+    if not album or san.normalize_album(album) == "Single":
+        return None
+    bare = san._bare_album(album)
+    recs = san._search_recordings(f'recording:"{title}" AND release:"{bare}"', limit=25)
+    if not recs:
+        return None
+    t_key, a_key = san._folder_key(title), san._folder_key(bare)
+    artists = {}
+    for rec in recs:
+        if san._folder_key(rec.get("title") or "") != t_key:
+            continue
+        if not any(san._release_group_key(rel) == a_key or san._folder_key(rel.get("title") or "") == a_key
+                   for rel in rec.get("releases") or []):
+            continue
+        name = san._first_artist_name(rec)
+        if name:
+            artists.setdefault(san._artist_key(name), name)
+    return next(iter(artists.values())) if len(artists) == 1 else None
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Move ripped-album tracks the sanitizer filed under their track number back.")
+    parser = argparse.ArgumentParser(description="Repair tracks the sanitizer filed under their track number.")
     parser.add_argument("--root", default=os.environ.get("MUSIC_PATH"), help="Music root folder here (default: $MUSIC_PATH).")
     parser.add_argument("--plex-root", default=os.environ.get("PLEX_MUSIC_PATH") or "/music", help="Music root as Plex sees it.")
     parser.add_argument("--apply", action="store_true", help="Apply (default is a dry run).")
+    parser.add_argument("--delete-duplicates", action="store_true",
+                        help="Delete a file that is another copy of a track Plex has in the same playlist, instead of moving it.")
     args = parser.parse_args(argv)
-    url, token = os.environ.get("PLEX_URL", "").rstrip("/"), os.environ.get("PLEX_TOKEN", "")
     if not args.root or not os.path.isdir(args.root):
         parser.error("--root must be the music folder on this machine")
-    if not url or not token:
-        parser.error("PLEX_URL and PLEX_TOKEN must be set")
+    root = os.path.abspath(args.root)
 
-    checked = repaired = unsure = 0
-    for track in plex_tracks(url, token):
-        stem, ext = os.path.splitext(os.path.basename(track["file"]))
-        if " - " not in stem:
+    url, token = os.environ.get("PLEX_URL", "").rstrip("/"), os.environ.get("PLEX_TOKEN", "")
+    plex = None
+    if url and token:
+        try:
+            plex = PlexIndex(plex_tracks(url, token), args.plex_root, root)
+            print(f"Plex: {sum(len(v) for v in plex.by_title.values())} tracks indexed")
+        except Exception as exc:  # noqa: BLE001
+            print(f"Plex could not be read ({exc}); going on with tags and MusicBrainz only")
+    else:
+        print("PLEX_URL/PLEX_TOKEN not set; going on with tags and MusicBrainz only")
+
+    found = repaired = unknown = duplicates = 0
+    for path, base, album_folder in numbered_files(root):
+        found += 1
+        rel = os.path.relpath(path, root)
+        tags = san.read_tags(path) or {}
+        first = lambda k: (tags.get(k) or [""])[0]  # noqa: E731
+        stem, ext = os.path.splitext(os.path.basename(path))
+        title = first("title") or title_of(stem)
+        album = first("album") or album_folder
+        copy = None
+
+        artist = next((a for a in (first("artist"), first("albumartist")) if a and not san.is_track_number(a)), "")
+        how = "the file's own tags"
+        if not artist and plex:
+            hit = plex.lookup(title, base, album, path)
+            if hit:
+                artist, album, copy, how = hit[0], hit[1] or album, hit[2], hit[3]
+        if not artist:
+            artist, how = mb_artist(title, album) or "", "MusicBrainz, this title on this album"
+        print(f"\n  {rel}")
+        if not artist:
+            unknown += 1
+            print("    ? artist unknown: no other copy in Plex, and MusicBrainz has no "
+                  f"'{title}' on '{album or '(no album)'}'. Left alone; tag the artist by hand.")
             continue
-        number, title_part = [p.strip() for p in stem.split(" - ", 1)]
-        if not san.is_track_number(number):
-            continue
-        original = local_path(track["file"], args.plex_root, args.root)
-        if not original or os.path.exists(original):
-            continue  # not touched by the sanitizer, or not under this root
-        checked += 1
-        playlist = os.path.relpath(original, args.root).split(os.sep)[0]
-        candidates = find_moved(args.root, playlist, number, title_part, ext)
-        if len(candidates) != 1:
-            unsure += 1
-            print(f"  ? {os.path.relpath(original, args.root)}: {len(candidates)} candidate files under {playlist}/{number}/, left alone")
-            continue
-        moved = candidates[0]
-        tags = san.read_tags(moved) or {}
-        tag_artist = (tags.get("artist") or [""])[0]
-        if tag_artist and not san.is_track_number(tag_artist):
-            unsure += 1
-            print(f"  ? {os.path.relpath(moved, args.root)}: artist tag is '{tag_artist}', not a track number, left alone")
-            continue
-        artist = track["artist"] or "Unknown Artist"
-        title = (tags.get("title") or [""])[0] or track["title"]
-        album = (tags.get("album") or [""])[0] or track["album"]
-        print(f"  {os.path.relpath(moved, args.root)}\n    -> {os.path.relpath(original, args.root)}  (artist: '{tag_artist or '(none)'}' -> '{artist}')")
-        if args.apply:
-            if not san.write_tags(moved, artist, title, album):
-                unsure += 1
-                print("    tag write failed, not moved")
+
+        mb_ids = {}
+        canon = san.canonical_metadata(artist, title, album)
+        if canon and not canon.get("error"):
+            artist, title = canon["artist"], canon["title"]
+            opt = san.canonical_album(album, canon["options"])
+            if opt:
+                album = opt["album"]
+            mb_ids = {"musicbrainz_trackid": canon["mbid"], "musicbrainz_artistid": canon["artist_id"],
+                      "musicbrainz_releasegroupid": opt["rg_id"] if opt else ""}
+        target = san.build_new_path(base, "artist_album", artist, title, album, ext)
+        print(f"    artist: {artist}  (from {how})")
+        print(f"    -> {os.path.relpath(target, root)}" + ("" if mb_ids.get("musicbrainz_trackid") else "  (no MusicBrainz id found)"))
+        if copy:
+            duplicates += 1
+            if args.delete_duplicates:
+                print(f"    duplicate of {os.path.relpath(copy, root)}: {'deleted' if args.apply else 'would be deleted'}")
+                if args.apply:
+                    os.remove(path)
+                    san.remove_empty_parents(os.path.dirname(path), base)
+                repaired += 1
                 continue
-            san.move_file(moved, original, base=os.path.join(args.root, playlist))
+            print(f"    duplicate of {os.path.relpath(copy, root)} (--delete-duplicates deletes this copy instead of moving it)")
+        if args.apply:
+            if not san.write_tags(path, artist, title, album, mb_ids):
+                print("    tag write failed, not moved")
+                unknown += 1
+                continue
+            san.move_file(path, target, base=base)
         repaired += 1
 
     verb = "repaired" if args.apply else "would repair"
-    print(f"\n{checked} numbered tracks whose file Plex no longer finds; {verb} {repaired}, left alone {unsure}.")
+    dup_note = f", {duplicates} of them {'deleted as' if args.delete_duplicates else 'are'} duplicates of files you already have"
+    print(f"\n{found} files in numbered folders; {verb} {repaired}{dup_note if duplicates else ''}; left alone {unknown}.")
     if not args.apply and repaired:
         print("Dry run: add --apply to do it.")
     return 0

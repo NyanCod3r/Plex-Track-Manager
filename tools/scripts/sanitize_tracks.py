@@ -613,13 +613,17 @@ def _pick_recording(recs, album_hint, title=""):
     else the best studio recording (never a concert one, M16; the plain album
     version before demos, edits and compilation-only variants).
     """
+    # A recording with exactly this title always beats a variant ("Japan" over
+    # "Japan (instrumental)"), whatever release the album hint points at.
+    exact = [rec for rec in recs if _normalize_text(rec.get("title") or "") == _normalize_text(title)]
+    pool = exact or recs
     if album_hint:
         hint = _folder_key(_bare_album(album_hint))
-        for rec in recs:
+        for rec in pool:
             for rel in rec.get("releases", []):
                 if (rel.get("status") or "Official") == "Official" and _release_group_key(rel) == hint:
                     return rec
-    studio = [rec for rec in recs if not _is_live_recording(rec, title)] or recs
+    studio = [rec for rec in pool if not _is_live_recording(rec, title)] or pool
     return max(studio, key=lambda rec: _recording_rank(rec, title))
 
 
