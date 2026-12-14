@@ -1053,17 +1053,23 @@ def _save_tag_cache(path: str, cache: dict) -> None:
 def _track_file_mbid(plex, track, music_path: str, plex_music_path: str, tag_cache: dict) -> Tuple[str, bool, str, str]:
     """
     The recording id in a Plex track's file tags: read from the file when it
-    is reachable from here, else through the Plex server. Returns
+    is reachable from here (a file without one is identified by its fingerprint
+    and tagged, when AcoustID is set up), else through the Plex server. Returns
     (mbid, read ok, local path or "", file as Plex reports it); read ok is
     False when neither way could open the file (Plex answers 404 for an entry
     whose file is gone), and "disk" or "plex" is told apart by the local path.
     """
-    from plex_utils import _read_file_mbid
+    from plex_utils import _read_file_mbid, identify_file_by_sound
     plex_file = _plex_track_file(track)
     if music_path:
         path = _local_path(plex_file, music_path, plex_music_path)
         if path and os.path.isfile(path):
-            return _read_file_mbid(path), True, path, plex_file
+            mbid = _read_file_mbid(path)
+            if not mbid:
+                # No id in the tags: the sound says what it is, once, and the id goes into the file.
+                mbid = identify_file_by_sound(path, getattr(track, "originalTitle", None) or getattr(track, "grandparentTitle", "") or "",
+                                              getattr(track, "title", "") or "")
+            return mbid, True, path, plex_file
     mbid, read_ok = _read_mbid_via_plex(plex, track, tag_cache)
     return mbid, read_ok, "", plex_file
 

@@ -65,6 +65,8 @@ Plex-Track-Manager syncs your Plex listening habits to ListenBrainz, generates *
 | `PLEX_SCAN_LIBRARIES` | Comma-separated Plex music library names to scan in full after downloads, as an alternative to `PLEX_MUSIC_PATH`. | No | |
 | `QUARANTINE_PATH` | Where downloads that fail validation (wrong video, live recording, wrong length) are moved. A quarantined track is not downloaded again until its file is removed from this folder. | No | `<MUSIC_PATH>/_quarantine` |
 | `DURATION_TOLERANCE` | Seconds a download may differ from the expected track length before it is quarantined. | No | `300` |
+| `ACOUSTID_KEY` | AcoustID application key (free, from [acoustid.org/new-application](https://acoustid.org/new-application)). With it, files are identified by their sound: a download whose fingerprint names another song is quarantined, and a file without a recording id gets one from its fingerprint. Without it, names only. | Recommended | |
+| `ACOUSTID_USER_KEY` | Your personal AcoustID key (shown on your acoustid.org account page). Only used by `tools/scripts/set_track_id.py --submit` to teach AcoustID a fingerprint you matched by hand. | No | |
 
 An empty value is treated as unset, so the default applies.
 
@@ -117,6 +119,7 @@ docker run -d \
   -e LISTENBRAINZ_USERNAME="your_lb_username" \
   -e UNMATCHED_TRACKS_JSON="/data/unmatched" \
   -e MB_CACHE_FILE="/data/mb_cache.json" \
+  -e ACOUSTID_KEY="your_acoustid_app_key" \
   -v /path/to/your/music:/music \
   -v /path/to/data:/data \
   nyancod3r/plex-track-manager:latest
@@ -213,6 +216,14 @@ Duplicate detection uses MBIDs rather than artist/title strings, so tracks impor
 The cycle only ever adds to ListenBrainz. To make ListenBrainz match Plex, removals included, run `tools/scripts/sync_playlists_to_lb.py` (see [tools/scripts/README.md](tools/scripts/README.md)).
 
 The same ids are written into every downloaded file (`musicbrainz_trackid`, plus the artist, release and release-group ids when the source knows them). At the start of each cycle the app indexes the ids found in the tags under `MUSIC_PATH` (cached in `MBID_INDEX_FILE`, so only new or changed files are read). A ListenBrainz, Discover Weekly or Release Radar track whose recording id is already in a local file is never downloaded again, wherever that file lives, and a file found by name gets the id backfilled so it is matched by id from then on. Files that came from elsewhere have no id until `tools/scripts/sanitize_tracks.py` has tagged them; until then they are matched by name as before.
+
+### Identifying files by sound
+
+With `ACOUSTID_KEY` set, the file's audio decides what it is, and names are only a fallback. The image ships `fpcalc` (Chromaprint), which turns the first two minutes of a file into a fingerprint; AcoustID answers with the MusicBrainz recordings other users have linked to that sound, each with a score. A match is trusted at a score of 0.9 or better, nothing below. Three places use it:
+
+- **Every download** is fingerprinted after the duration and title checks. When the fingerprint names another song than the one asked for (a wrong video, or a concert recording where the studio track was wanted) the file is quarantined like any other bad download. A match for the same song on another release or remaster is fine, and the recording id the playlist asked for is kept. The fingerprint is written into the file (`acoustid_fingerprint`, with `acoustid_id` when it matched).
+- **A Plex track whose file has no recording id** (loved-tracks and playlist sync, file reachable under `MUSIC_PATH`) is identified by its fingerprint once; the recording id, artist id and fingerprint go into the file, so the next cycle reads the id directly. Only when the sound is not recognised is the track looked up by name as before.
+- **`tools/scripts/sanitize_tracks.py`** identifies every file it processes by sound first and stores the fingerprint, so the whole library is verified once; see [tools/scripts/README.md](tools/scripts/README.md). A file the fingerprint cannot place, or placed wrongly, is fixed by hand with `set_track_id.py`, which can also teach AcoustID the fingerprint. Editing a track in Plex's web UI does not help here: Plex keeps those edits in its own database and never writes to the file.
 
 MBID lookups are cached in memory and optionally persisted to `MB_CACHE_FILE`. The first sync cycle performs one MusicBrainz API request per track (rate-limited to 1 req/sec). Subsequent cycles skip already-cached lookups, making sync significantly faster.
 

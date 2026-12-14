@@ -1864,3 +1864,265 @@ class TestQualifiedTitleMatch(unittest.TestCase):
         self.lb._mb_cache.clear()
         mbid, _ = self._lookup("Black Sabbath", "Snowblind - Club Mix", [self._rec("snow", "Snowblind", artist="Black Sabbath")])
         self.assertEqual(mbid, "")
+
+
+class TestAcoustID(unittest.TestCase):
+    """Files are identified by their sound first (AcoustID, score >= 0.9), by name only when that finds nothing."""
+
+    def _client(self):
+        import importlib.util
+        path = os.path.join(os.path.dirname(__file__), "..", "tools", "scripts", "acoustid_client.py")
+        spec = importlib.util.spec_from_file_location("acoustid_client_scripts", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def _sanitizer(self):
+        import importlib.util
+        path = os.path.join(os.path.dirname(__file__), "..", "tools", "scripts", "sanitize_tracks.py")
+        spec = importlib.util.spec_from_file_location("sanitize_tracks", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    RESULTS = [
+        {"id": "aid-1", "score": 0.97, "recordings": [
+            {"id": "rec-remaster", "title": "Out of Time (2002 remaster)", "sources": 3, "artists": [{"id": "rs", "name": "The Rolling Stones"}]},
+            {"id": "rec-plain", "title": "Out of Time", "sources": 40, "artists": [{"id": "rs", "name": "The Rolling Stones"}]}]},
+        {"id": "aid-2", "score": 0.41, "recordings": [{"id": "rec-other", "title": "Something Else", "sources": 9, "artists": [{"name": "Nobody"}]}]},
+    ]
+
+    def test_client_copies_are_identical(self):
+        here = os.path.dirname(__file__)
+        a = open(os.path.join(here, "..", "src", "acoustid_client.py")).read()
+        b = open(os.path.join(here, "..", "tools", "scripts", "acoustid_client.py")).read()
+        self.assertEqual(a, b, "src/acoustid_client.py and tools/scripts/acoustid_client.py must stay identical")
+
+    def test_choose_recording_trusts_only_a_strong_match_and_prefers_the_named_recording(self):
+        ac = self._client()
+        pick = ac.choose_recording(self.RESULTS, "Rolling Stones", "Out Of Time")
+        self.assertEqual((pick["mbid"], pick["acoustid_id"], pick["score"]), ("rec-plain", "aid-1", 0.97))
+        # no title hint: the recording most users submitted
+        self.assertEqual(ac.choose_recording(self.RESULTS)["mbid"], "rec-plain")
+        # the only strong result's recordings; 0.41 is never trusted
+        self.assertIsNone(ac.choose_recording(self.RESULTS[1:], "Nobody", "Something Else"))
+        self.assertIsNone(ac.choose_recording([]))
+
+    def test_identify_runs_fpcalc_and_returns_the_fingerprint_even_without_a_match(self):
+        ac = self._client()
+        proc = MagicMock(returncode=0, stdout='{"duration": 215.4, "fingerprint": "AQADtEm"}')
+        with patch.dict(os.environ, {"ACOUSTID_KEY": "k"}), patch.object(ac, "_fpcalc", "/usr/bin/fpcalc"), \
+             patch.object(ac.subprocess, "run", return_value=proc) as run, \
+             patch.object(ac, "lookup", return_value=self.RESULTS) as lookup:
+            ident = ac.identify("/m/x.flac", "Rolling Stones", "Out Of Time")
+            self.assertEqual(run.call_args[0][0], ["/usr/bin/fpcalc", "-json", "/m/x.flac"])
+            self.assertEqual(lookup.call_args[0], (215, "AQADtEm"))
+            self.assertEqual((ident["fingerprint"], ident["duration"], ident["match"]["mbid"]), ("AQADtEm", 215, "rec-plain"))
+            with patch.object(ac, "lookup", return_value=[]):
+                self.assertEqual(ac.identify("/m/x.flac")["match"], None)
+                self.assertEqual(ac.identify("/m/x.flac")["fingerprint"], "AQADtEm")
+            with patch.object(ac, "lookup", return_value=None):
+                self.assertEqual(ac.identify("/m/x.flac")["error"], "AcoustID could not be reached")
+        with patch.dict(os.environ, {"ACOUSTID_KEY": ""}):
+            self.assertFalse(ac.enabled())
+            self.assertIsNone(ac.identify("/m/x.flac"))
+
+    def _canon(self):
+        return {"artist": "The Rolling Stones", "title": "Out of Time", "mbid": "rec-plain", "artist_id": "rs",
+                "options": [{"album": "Aftermath", "type": "Album", "date": "1966", "secondary": [], "rg_id": "rg-after"}]}
+
+    def test_sanitizer_uses_the_fingerprint_before_the_name(self):
+        san = self._sanitizer()
+        fp = {"fingerprint": "AQADtEm", "acoustid_id": "aid-1", "score": 0.97, "canon": self._canon()}
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "P", "Some Channel - whatever this is (official video).mp3")
+            os.makedirs(os.path.dirname(path))
+            open(path, "wb").close()
+            stats = {"applied": 0, "preview": 0, "skipped": 0, "flagged": 0, "unreadable": 0, "errors": 0, "mb_failed": 0,
+                     "clean": 0, "fingerprinted": 0, "reidentified": 0}
+            written, moved = [], []
+            with patch.object(san, "read_tags", return_value={"artist": ["Some Channel"], "title": ["whatever this is (official video)"]}), \
+                 patch.object(san, "fingerprint_metadata", return_value=fp), \
+                 patch.object(san, "canonical_metadata", side_effect=AssertionError("names must not be looked up")), \
+                 patch.object(san, "write_tags", side_effect=lambda p, a, t, al, ids=None: written.append((a, t, al, ids)) or True), \
+                 patch.object(san, "move_file", side_effect=lambda src, dst, base=None: moved.append(dst) or dst):
+                san.process_track(path, root, "artist_album", True, True, stats)
+            self.assertEqual(stats["applied"], 1)
+            self.assertEqual(stats["reidentified"], 1, "the audio was another song than the name said")
+            a, t, al, ids = written[0]
+            self.assertEqual((a, t, al), ("The Rolling Stones", "Out of Time", "Aftermath"))
+            self.assertEqual(ids["musicbrainz_trackid"], "rec-plain")
+            self.assertEqual(ids["acoustid_fingerprint"], "AQADtEm")
+            self.assertEqual(ids["acoustid_id"], "aid-1")
+            self.assertTrue(moved[0].endswith(os.path.join("P", "The Rolling Stones", "Aftermath", "The Rolling Stones - Out Of Time.mp3")), moved[0])
+
+    def test_sanitizer_falls_back_to_names_below_the_score_and_stores_the_fingerprint(self):
+        san = self._sanitizer()
+        fp = {"fingerprint": "AQADtEm", "acoustid_id": "", "score": 0.0, "canon": None}
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "P", "Rolling Stones - Out Of Time.flac")
+            os.makedirs(os.path.dirname(path))
+            open(path, "wb").close()
+            stats = {"applied": 0, "preview": 0, "skipped": 0, "flagged": 0, "unreadable": 0, "errors": 0, "mb_failed": 0,
+                     "clean": 0, "fingerprinted": 0, "reidentified": 0}
+            written = []
+            with patch.object(san, "read_tags", return_value={"artist": ["Rolling Stones"], "title": ["Out Of Time"]}), \
+                 patch.object(san, "fingerprint_metadata", return_value=fp), \
+                 patch.object(san, "canonical_metadata", return_value=self._canon()) as by_name, \
+                 patch.object(san, "write_tags", side_effect=lambda p, a, t, al, ids=None: written.append(ids) or True), \
+                 patch.object(san, "move_file", side_effect=lambda src, dst, base=None: dst):
+                san.process_track(path, root, "artist_album", True, True, stats)
+            self.assertTrue(by_name.called)
+            self.assertEqual(written[0]["musicbrainz_trackid"], "rec-plain")
+            self.assertEqual(written[0]["acoustid_fingerprint"], "AQADtEm")
+            self.assertNotIn("acoustid_id", written[0])
+
+    def test_sanitizer_only_stores_the_fingerprint_on_a_clean_tagged_file_without_a_match(self):
+        san = self._sanitizer()
+        fp = {"fingerprint": "AQADtEm", "acoustid_id": "", "score": 0.0, "canon": None}
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "P", "The Rolling Stones", "Aftermath", "The Rolling Stones - Out Of Time.flac")
+            os.makedirs(os.path.dirname(path))
+            open(path, "wb").close()
+            stats = {"applied": 0, "preview": 0, "skipped": 0, "flagged": 0, "unreadable": 0, "errors": 0, "mb_failed": 0,
+                     "clean": 0, "fingerprinted": 0, "reidentified": 0}
+            written = []
+            tags = {"artist": ["The Rolling Stones"], "title": ["Out of Time"], "album": ["Aftermath"], "musicbrainz_trackid": ["rec-plain"]}
+            with patch.object(san, "fingerprinting", return_value=True), \
+                 patch.object(san, "read_tags", return_value=tags), \
+                 patch.object(san, "fingerprint_metadata", return_value=fp), \
+                 patch.object(san, "canonical_metadata", side_effect=AssertionError("a tagged file is not re-looked-up by name")), \
+                 patch.object(san, "write_tags", side_effect=lambda p, a, t, al, ids=None: written.append((a, t, al, ids)) or True), \
+                 patch.object(san, "move_file", side_effect=AssertionError("must not move")):
+                san.process_track(path, root, "artist_album", True, True, stats)
+            self.assertEqual(stats["fingerprinted"], 1)
+            self.assertEqual(written, [("The Rolling Stones", "Out of Time", "Aftermath", {"acoustid_fingerprint": "AQADtEm"})])
+            # with the fingerprint stored the file is not touched again
+            tags["acoustid_fingerprint"] = ["AQADtEm"]
+            with patch.object(san, "fingerprinting", return_value=True), patch.object(san, "read_tags", return_value=tags), \
+                 patch.object(san, "fingerprint_metadata", side_effect=AssertionError("already fingerprinted")):
+                self.assertIsNone(san.process_track(path, root, "artist_album", True, True, stats))
+
+    def test_sanitizer_stops_when_acoustid_is_unreachable(self):
+        san = self._sanitizer()
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "P", "Rolling Stones - Out Of Time.flac")
+            os.makedirs(os.path.dirname(path))
+            open(path, "wb").close()
+            stats = {"applied": 0, "preview": 0, "skipped": 0, "flagged": 0, "unreadable": 0, "errors": 0, "mb_failed": 0,
+                     "clean": 0, "fingerprinted": 0, "reidentified": 0, "mb_failed_run": 2}
+            with patch.object(san, "read_tags", return_value={"artist": ["Rolling Stones"], "title": ["Out Of Time"]}), \
+                 patch.object(san, "fingerprint_metadata", return_value={"error": "AcoustID could not be reached"}), \
+                 patch.object(san, "write_tags", side_effect=AssertionError("must not write")):
+                self.assertEqual(san.process_track(path, root, "artist_album", True, True, stats), "mb_down")
+            self.assertEqual(stats["mb_failed"], 1)
+
+    def test_canonical_from_recording_uses_one_lookup_and_404_is_unknown_not_an_outage(self):
+        san = self._sanitizer()
+        rec = {"id": "rec-plain", "title": "Out of Time", "artist-credit": [{"name": "The Rolling Stones", "artist": {"name": "The Rolling Stones", "id": "rs"}}],
+               "releases": [{"title": "Aftermath", "status": "Official", "date": "1966-04-15",
+                             "release-group": {"id": "rg-after", "title": "Aftermath", "primary-type": "Album", "secondary-types": []}}]}
+        with patch.object(san, "_mb_get", return_value=rec) as get:
+            canon = san.canonical_from_recording("rec-plain")
+            san.canonical_from_recording("rec-plain")
+        self.assertEqual(get.call_count, 1)
+        self.assertEqual((canon["artist"], canon["title"], canon["mbid"], canon["artist_id"]), ("The Rolling Stones", "Out of Time", "rec-plain", "rs"))
+        self.assertEqual(canon["options"][0]["album"], "Aftermath")
+        with patch.object(san, "_mb_get", return_value={}):
+            self.assertIsNone(san.canonical_from_recording("nope"))
+        with patch.object(san, "_mb_get", return_value=None):
+            self.assertIn("error", san.canonical_from_recording("down"))
+        resp = MagicMock(status_code=404)
+        with patch.object(san.requests, "get", return_value=resp), patch.object(san.time, "sleep"):
+            self.assertEqual(san._mb_get("/recording/nope", {}), {})
+
+    def test_app_quarantines_a_download_whose_sound_is_another_song(self):
+        import plex_utils
+        match = {"mbid": "rec-live", "title": "Orion (live, Turin 2018)", "artist": "Metallica", "artist_id": "m", "score": 0.95, "acoustid_id": "aid-l", "sources": 2}
+        ident = {"fingerprint": "AQADtEm", "duration": 500, "match": match, "error": ""}
+        with patch.object(plex_utils.acoustid, "identify", return_value=ident):
+            ok, reason, tags = plex_utils._fingerprint_check("/m/x.flac", "Metallica", "Orion", {"musicbrainz_trackid": "rec-orion"})
+        self.assertFalse(ok)
+        self.assertIn("Orion (live, Turin 2018)", reason)
+        self.assertEqual(tags, {"acoustid_fingerprint": "AQADtEm", "acoustid_id": "aid-l"})
+        # the same song on another release: fine, the playlist's id is kept
+        ident["match"] = dict(match, mbid="rec-remaster", title="Orion (remastered version)")
+        with patch.object(plex_utils.acoustid, "identify", return_value=ident):
+            ok, _, tags = plex_utils._fingerprint_check("/m/x.flac", "Metallica", "Orion", {"musicbrainz_trackid": "rec-orion"})
+        self.assertTrue(ok)
+        for other in ("Orion (Satin Jackets remix)", "Orion (instrumental)", "Orion (demo)", "Orion - Live at Wembley"):
+            self.assertFalse(plex_utils._same_song(other, "Orion"), other)
+        self.assertTrue(plex_utils._same_song("Orion (2002 remaster)", "Orion"))
+        self.assertTrue(plex_utils._same_song("Japan (Satin Jackets remix)", "Japan (Satin Jackets Remix)"))
+        # no match or AcoustID off: nothing concluded, the fingerprint is still stored when there is one
+        ident["match"] = None
+        with patch.object(plex_utils.acoustid, "identify", return_value=ident):
+            self.assertEqual(plex_utils._fingerprint_check("/m/x.flac", "Metallica", "Orion"), (True, "", {"acoustid_fingerprint": "AQADtEm"}))
+        with patch.object(plex_utils.acoustid, "identify", return_value=None):
+            self.assertEqual(plex_utils._fingerprint_check("/m/x.flac", "Metallica", "Orion"), (True, "", {}))
+
+    def test_app_identifies_an_untagged_file_by_sound_and_writes_the_id(self):
+        import plex_utils
+        import listenbrainz_utils as lb
+        match = {"mbid": "rec-plain", "title": "Out of Time", "artist": "The Rolling Stones", "artist_id": "rs", "score": 0.97, "acoustid_id": "aid-1", "sources": 40}
+        ident = {"fingerprint": "AQADtEm", "duration": 215, "match": match, "error": ""}
+        audio = MagicMock()
+        audio.__setitem__ = MagicMock()
+        with patch.object(plex_utils.acoustid, "identify", return_value=ident), \
+             patch.object(plex_utils.mutagen, "File", return_value=audio), \
+             patch.object(plex_utils, "register_file_mbid") as reg:
+            self.assertEqual(plex_utils.identify_file_by_sound("/m/x.flac", "Rolling Stones", "Out Of Time"), "rec-plain")
+        written = {k.args[0]: k.args[1] for k in audio.__setitem__.call_args_list}
+        self.assertEqual(written, {"musicbrainz_trackid": "rec-plain", "musicbrainz_artistid": "rs",
+                                   "acoustid_fingerprint": "AQADtEm", "acoustid_id": "aid-1"})
+        audio.save.assert_called_once()
+        reg.assert_called_once_with("/m/x.flac", "rec-plain")
+        with patch.object(plex_utils.acoustid, "identify", return_value=None):
+            self.assertEqual(plex_utils.identify_file_by_sound("/m/x.flac"), "")
+        # _track_file_mbid: a reachable file without an id is identified by sound
+        track = MagicMock(title="Out Of Time", grandparentTitle="Rolling Stones", originalTitle=None)
+        with tempfile.TemporaryDirectory() as music:
+            local = os.path.join(music, "P", "x.flac")
+            os.makedirs(os.path.dirname(local))
+            open(local, "wb").close()
+            with patch.object(lb, "_plex_track_file", return_value="/music/P/x.flac"), \
+                 patch.object(plex_utils, "_read_file_mbid", return_value=""), \
+                 patch.object(plex_utils, "identify_file_by_sound", return_value="rec-plain") as by_sound:
+                mbid, ok, path, _ = lb._track_file_mbid(None, track, music, "/music", {})
+            self.assertEqual((mbid, ok, path), ("rec-plain", True, local))
+            self.assertEqual(by_sound.call_args[0], (local, "Rolling Stones", "Out Of Time"))
+
+    def test_set_track_id_tags_and_files_a_track_by_hand(self):
+        import importlib.util
+        path = os.path.join(os.path.dirname(__file__), "..", "tools", "scripts", "set_track_id.py")
+        spec = importlib.util.spec_from_file_location("set_track_id", path)
+        tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tool)
+        self.assertEqual(tool.parse_mbid("https://musicbrainz.org/recording/0f3a7a2e-1b2c-4d5e-8f90-123456789abc"), "0f3a7a2e-1b2c-4d5e-8f90-123456789abc")
+        self.assertEqual(tool.parse_mbid("nonsense"), "")
+        with tempfile.TemporaryDirectory() as root:
+            src = os.path.join(root, "Acid", "B1", "Filling", "B1 - Gonch.mp3")
+            os.makedirs(os.path.dirname(src))
+            open(src, "wb").close()
+            canon = {"artist": "Dave Clarke", "title": "Gonch", "mbid": "0f3a7a2e-1b2c-4d5e-8f90-123456789abc", "artist_id": "dc",
+                     "options": [{"album": "Filling", "type": "EP", "date": "1998", "secondary": [], "rg_id": "rg-fill"}]}
+            written = []
+            with patch.object(tool.san, "read_tags", return_value={"artist": ["B1"], "title": ["Gonch"]}), \
+                 patch.object(tool.san, "canonical_from_recording", return_value=canon), \
+                 patch.object(tool.san, "write_tags", side_effect=lambda p, a, t, al, ids=None: written.append((a, t, al, ids)) or True), \
+                 patch.object(tool.acoustid, "fpcalc_path", return_value="/usr/bin/fpcalc"), \
+                 patch.object(tool.acoustid, "fingerprint", return_value=(300, "AQADgonch")), \
+                 patch.object(tool.acoustid, "api_key", return_value="k"), \
+                 patch.object(tool.acoustid, "submit", return_value=True) as submit, \
+                 patch.dict(os.environ, {"ACOUSTID_USER_KEY": "u"}):
+                tool.main([src, "https://musicbrainz.org/recording/0f3a7a2e-1b2c-4d5e-8f90-123456789abc", "--root", root])
+                self.assertTrue(os.path.exists(src) and not written, "dry run changes nothing")
+                tool.main([src, "0f3a7a2e-1b2c-4d5e-8f90-123456789abc", "--root", root, "--apply", "--submit"])
+            self.assertTrue(os.path.exists(os.path.join(root, "Acid", "Dave Clarke", "Filling", "Dave Clarke - Gonch.mp3")))
+            self.assertFalse(os.path.exists(os.path.join(root, "Acid", "B1")))
+            a, t, al, ids = written[0]
+            self.assertEqual((a, t, al), ("Dave Clarke", "Gonch", "Filling"))
+            self.assertEqual(ids["musicbrainz_trackid"], "0f3a7a2e-1b2c-4d5e-8f90-123456789abc")
+            self.assertEqual(ids["musicbrainz_releasegroupid"], "rg-fill")
+            self.assertEqual(ids["acoustid_fingerprint"], "AQADgonch")
+            submit.assert_called_once_with(300, "AQADgonch", "0f3a7a2e-1b2c-4d5e-8f90-123456789abc", "u")

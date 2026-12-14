@@ -28,6 +28,8 @@ import sys
 import time
 import mutagen
 
+import acoustid_client as acoustid  # identify audio by sound before trusting names
+
 SUPPORTED_FORMATS = [".flac", ".mp3"]
 youtube_url_cache = {}
 
@@ -294,6 +296,82 @@ def _download_is_valid(filepath: str, artist_name: str, track_name: str, expecte
     if looks_live(emb_title, track_name):
         return False, f"live recording (got '{emb_title}')"
     return True, ""
+
+
+# A qualifier that makes a recording another performance of the song, not another release of it.
+_OTHER_RECORDING_RE = re.compile(r"\b(live|remix|remixed|instrumental|karaoke|cover|demo|acoustic|rehearsal|a ?cappella)\b", re.IGNORECASE)
+
+
+def _same_song(found_title: str, wanted_title: str) -> bool:
+    """
+    The recording a fingerprint found is the song that was asked for: same
+    title once bracketed or trailing qualifiers are dropped ("Orion (2002
+    remaster)" is "Orion"), unless the qualifier says live, remix,
+    instrumental, karaoke, cover, demo, acoustic: those are other recordings.
+    """
+    def bare(t):
+        return re.sub(r"\s*[\(\[][^\)\]]*[\)\]]|\s-\s[^-]*$", "", str(t or "")).strip()
+    if normalize_for_matching(found_title) == normalize_for_matching(wanted_title):
+        return True
+    if looks_live(found_title, wanted_title):
+        return False
+    qualifier = str(found_title or "")[len(bare(found_title)):]
+    if _OTHER_RECORDING_RE.search(qualifier) and not _OTHER_RECORDING_RE.search(str(wanted_title or "")):
+        return False
+    return normalize_for_matching(bare(found_title)) == normalize_for_matching(bare(wanted_title))
+
+
+def _fingerprint_check(filepath: str, artist_name: str, track_name: str, mb_ids: dict = None) -> tuple:
+    """
+    Identify a download by its sound (AcoustID). Returns (ok, reason, tags):
+    ok is False when the fingerprint names another song than the one asked
+    for (a wrong video, or a concert recording, M10/M16); tags hold the
+    fingerprint (and AcoustID id) to store in the file. Nothing is concluded
+    when AcoustID is off, unreachable, or has no match of acoustid.MIN_SCORE.
+    """
+    ident = acoustid.identify(filepath, artist_name, track_name)
+    if not ident or ident.get("error") or not ident.get("fingerprint"):
+        return True, "", {}
+    tags = {acoustid.FINGERPRINT_TAG: ident["fingerprint"]}
+    match = ident.get("match")
+    if not match:
+        return True, "", tags
+    tags[acoustid.ID_TAG] = match["acoustid_id"]
+    if match["mbid"] == (mb_ids or {}).get("musicbrainz_trackid", ""):
+        return True, "", tags
+    if _same_song(match["title"], track_name):
+        return True, "", tags  # the song on another release or remaster: the id the playlist asked for is kept
+    return False, f"fingerprint says '{match['artist']} - {match['title']}' (AcoustID score {match['score']:.2f})", tags
+
+
+def identify_file_by_sound(path: str, artist: str = "", title: str = "") -> str:
+    """
+    Give a file that has no recording id one by its fingerprint. The recording
+    and artist ids and the fingerprint are written to its tags; names are left
+    to the sanitizer. Returns the recording id, or "" when AcoustID is off,
+    unreachable or not sure enough (acoustid.MIN_SCORE).
+    """
+    ident = acoustid.identify(path, artist, title)
+    match = (ident or {}).get("match")
+    if not match:
+        return ""
+    try:
+        audio = mutagen.File(path, easy=True)
+        if audio is None:
+            return ""
+        audio["musicbrainz_trackid"] = match["mbid"]
+        if match.get("artist_id"):
+            audio["musicbrainz_artistid"] = match["artist_id"]
+        audio[acoustid.FINGERPRINT_TAG] = ident["fingerprint"]
+        audio[acoustid.ID_TAG] = match["acoustid_id"]
+        audio.save()
+    except Exception as exc:
+        logging.warning(f"\u26A0\uFE0F  [MBID] Could not write the fingerprint id to '{path}': {exc}")
+        return ""
+    register_file_mbid(path, match["mbid"])
+    logging.info(f"\U0001F3B5 [MBID] '{os.path.basename(path)}' identified by sound as '{match['artist']} - {match['title']}' "
+                 f"(AcoustID score {match['score']:.2f})")
+    return match["mbid"]
 
 
 def _quarantine_file(filepath: str, quarantine_dir: str, reason: str) -> str:
@@ -659,7 +737,8 @@ def track_in_plex_library(plex, artist: str, title: str) -> bool:
 # ---------------------------------------------------------------------------
 MBID_INDEX_FILE = os.environ.get("MBID_INDEX_FILE", "") or os.path.join(
     os.path.dirname(SYNC_STATE_FILE) or ".", "mbid_index.json")
-MB_TAG_KEYS = ("musicbrainz_trackid", "musicbrainz_artistid", "musicbrainz_albumid", "musicbrainz_releasegroupid")
+MB_TAG_KEYS = ("musicbrainz_trackid", "musicbrainz_artistid", "musicbrainz_albumid", "musicbrainz_releasegroupid",
+               acoustid.FINGERPRINT_TAG, acoustid.ID_TAG)
 AUDIO_EXTS = (".flac", ".mp3")
 
 _mbid_index: dict = {}        # relpath -> {"mbid": str, "mtime": float, "size": int}
@@ -1008,11 +1087,14 @@ def download_track(output_folder: str, track_name: str, artist_name: str, expect
                 for f in new_audio:
                     filepath = os.path.join(output_folder, f)
                     ok, reason = _download_is_valid(filepath, artist_name, track_name, expected_duration)
+                    fp_tags = {}
+                    if ok:
+                        ok, reason, fp_tags = _fingerprint_check(filepath, artist_name, track_name, mb_ids)
                     if not ok:
                         _quarantine_file(filepath, quarantine_dir, reason)
                         track_download_failure(playlist_name, artist_name, track_name)
                         return False
-                    write_audio_metadata(filepath, artist_name, track_name, album_name, mb_ids)
+                    write_audio_metadata(filepath, artist_name, track_name, album_name, dict(mb_ids or {}, **fp_tags))
                     logging.debug(f"\U00002705 [{playlist_name}] Downloaded: {f}")
                 track_download_success(playlist_name, artist_name, track_name)
                 return True
@@ -1031,11 +1113,14 @@ def download_track(output_folder: str, track_name: str, artist_name: str, expect
                     for f in new_audio:
                         filepath = os.path.join(output_folder, f)
                         ok, reason = _download_is_valid(filepath, artist_name, track_name, expected_duration)
+                        fp_tags = {}
+                        if ok:
+                            ok, reason, fp_tags = _fingerprint_check(filepath, artist_name, track_name, mb_ids)
                         if not ok:
                             _quarantine_file(filepath, quarantine_dir, reason)
                             track_download_failure(playlist_name, artist_name, track_name)
                             return False
-                        write_audio_metadata(filepath, artist_name, track_name, album_name, mb_ids)
+                        write_audio_metadata(filepath, artist_name, track_name, album_name, dict(mb_ids or {}, **fp_tags))
                         logging.debug(f"\U00002705 [{playlist_name}] Downloaded (MP3 fallback): {f}")
                     track_download_success(playlist_name, artist_name, track_name)
                     return True

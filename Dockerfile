@@ -10,7 +10,7 @@ WORKDIR /app
 COPY . .
 
 # Install dependencies
-RUN apk add --no-cache ffmpeg
+RUN apk add --no-cache ffmpeg chromaprint
 RUN pip install -r /app/src/requirements.txt
 
 # Print ASCII art with release version

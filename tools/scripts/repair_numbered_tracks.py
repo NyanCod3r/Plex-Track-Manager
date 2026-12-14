@@ -10,6 +10,8 @@ ids when the recording is known) and moves it to
 <playlist>/<Artist>/<Album>/<Artist> - <Title>.ext, where the sanitizer puts
 files. The artist comes from, in this order:
 
+  0. the sound: an AcoustID fingerprint match (ACOUSTID_KEY and fpcalc set
+     up, see acoustid_client.py) names the recording outright;
   1. a real artist still present in the file's tags;
   2. Plex: the entry Plex still holds for the file's old path (same file name
      in the same playlist folder, file gone), or another copy of the song in
@@ -226,8 +228,19 @@ def main(argv=None):
         album = first("album") or album_folder
         copy = None
 
-        artist = next((a for a in (first("artist"), first("albumartist")) if a and not san.is_track_number(a)), "")
-        how = "the file's own tags"
+        # The sound first: a fingerprint match says what the audio is, whatever the file is called.
+        fp = san.fingerprint_metadata(path, "", title)
+        if fp and fp.get("error"):
+            print(f"\n  {rel}\n    -> skipped, {fp['error']}; rerun later")
+            unknown += 1
+            continue
+        canon = fp["canon"] if fp else None
+        artist, how = "", ""
+        if canon:
+            artist, title, how = canon["artist"], canon["title"], f"AcoustID fingerprint, score {fp['score']:.2f}"
+        if not artist:
+            artist = next((a for a in (first("artist"), first("albumartist")) if a and not san.is_track_number(a)), "")
+            how = "the file's own tags"
         if not artist and plex:
             hit = plex.lookup(title, base, album, path)
             if hit:
@@ -241,15 +254,16 @@ def main(argv=None):
                   f"'{title}' on '{album or '(no album)'}'. Left alone; tag the artist by hand.")
             continue
 
-        mb_ids = {}
-        canon = san.canonical_metadata(artist, title, album)
+        mb_ids = san.fingerprint_tags(fp)
+        if not canon:
+            canon = san.canonical_metadata(artist, title, album)
         if canon and not canon.get("error"):
             artist, title = canon["artist"], canon["title"]
             opt = san.canonical_album(album, canon["options"])
             if opt:
                 album = opt["album"]
-            mb_ids = {"musicbrainz_trackid": canon["mbid"], "musicbrainz_artistid": canon["artist_id"],
-                      "musicbrainz_releasegroupid": opt["rg_id"] if opt else ""}
+            mb_ids.update({"musicbrainz_trackid": canon["mbid"], "musicbrainz_artistid": canon["artist_id"],
+                           "musicbrainz_releasegroupid": opt["rg_id"] if opt else ""})
         target = san.build_new_path(base, "artist_album", artist, title, album, ext)
         print(f"    artist: {artist}  (from {how})")
         print(f"    -> {os.path.relpath(target, root)}" + ("" if mb_ids.get("musicbrainz_trackid") else "  (no MusicBrainz id found)"))

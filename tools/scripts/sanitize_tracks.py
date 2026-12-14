@@ -38,6 +38,12 @@ import time
 import mutagen
 import requests
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    import acoustid_client as acoustid  # fingerprints first, names second
+except ImportError:  # acoustid_client.py not copied along: names only
+    acoustid = None
+
 # ---------------------------------------------------------------------------
 # CONFIG - edit these to taste
 # ---------------------------------------------------------------------------
@@ -508,6 +514,8 @@ def _mb_get(path, params):
                 timeout=25,
             )
             _last_mb_request = time.time()
+            if resp.status_code == 404:
+                return {}
             if resp.status_code in (429, 503) or resp.status_code >= 500:
                 _last_mb_error = f"HTTP {resp.status_code}, MusicBrainz busy"
                 try:
@@ -767,6 +775,80 @@ def canonical_metadata(artist, title, album_hint=""):
     return result
 
 
+_recording_cache = {}
+
+
+def canonical_from_recording(mbid):
+    """
+    canonical_metadata's result for a recording id that is already known (one
+    MusicBrainz lookup, cached): {artist, title, options, mbid, artist_id}.
+    None when MusicBrainz has no such recording, {"error": why} when it could
+    not be reached (not cached, so a later file retries).
+    """
+    if mbid in _recording_cache:
+        return _recording_cache[mbid]
+    data = _mb_get(f"/recording/{mbid}", {"inc": "artist-credits+releases+release-groups", "fmt": "json"})
+    if data is None:
+        return {"error": _last_mb_error or "request failed"}
+    result = None
+    if data.get("id"):
+        result = {
+            "artist": _first_artist_name(data),
+            "title": data.get("title") or "",
+            "options": _collect_release_groups([data]),
+            "mbid": data["id"],
+            "artist_id": _first_artist_id(data),
+        }
+    _recording_cache[mbid] = result
+    return result
+
+
+def fingerprinting():
+    """True when files can be identified by sound (acoustid_client present, key set, fpcalc installed)."""
+    return acoustid is not None and acoustid.enabled()
+
+
+def fingerprint_metadata(path, hint_artist="", hint_title=""):
+    """
+    What the file's audio is, by AcoustID fingerprint (the main way a file is
+    identified; names are only used when this finds nothing).
+    {"fingerprint", "acoustid_id", "score", "canon"}: canon is
+    canonical_metadata's result for the recording the fingerprint matched with
+    a score of acoustid.MIN_SCORE or better, None when it matched nothing that
+    well (the fingerprint is still returned so it can be stored in the file).
+    {"error": why} when AcoustID or MusicBrainz could not be reached. None when
+    fingerprinting is off or the file could not be fingerprinted.
+    """
+    if not fingerprinting():
+        return None
+    ident = acoustid.identify(path, hint_artist, hint_title)
+    if ident is None:
+        return None
+    if ident["error"]:
+        return {"error": ident["error"]}
+    out = {"fingerprint": ident["fingerprint"], "acoustid_id": "", "score": 0.0, "canon": None}
+    match = ident["match"]
+    if match:
+        canon = canonical_from_recording(match["mbid"])
+        if canon and canon.get("error"):
+            return canon
+        if canon is None:  # MusicBrainz no longer has the recording: AcoustID's own names
+            canon = {"artist": match["artist"], "title": match["title"], "options": [],
+                     "mbid": match["mbid"], "artist_id": match["artist_id"]}
+        out.update(acoustid_id=match["acoustid_id"], score=match["score"], canon=canon)
+    return out
+
+
+def fingerprint_tags(fp):
+    """The tags that store a fingerprint_metadata result in the file."""
+    if not fp or fp.get("error"):
+        return {}
+    tags = {acoustid.FINGERPRINT_TAG: fp["fingerprint"]}
+    if fp.get("acoustid_id"):
+        tags[acoustid.ID_TAG] = fp["acoustid_id"]
+    return tags
+
+
 # ---------------------------------------------------------------------------
 # Interactive choice helpers
 # ---------------------------------------------------------------------------
@@ -956,11 +1038,15 @@ def process_track(path, root, structure, apply_changes, auto_yes, stats):
         return None
 
     hits = find_triggers(path, tags)
-    if not (tags.get("musicbrainz_trackid") or [""])[0]:
+    old_mbid = (tags.get("musicbrainz_trackid") or [""])[0]
+    if not old_mbid:
         # Files the app downloaded carry no YouTube junk (it is stripped on
         # download) but, before v0.11, no MusicBrainz id either: that alone is
         # a reason to look the track up, so the app can match it by id.
         hits.append(("no MusicBrainz id", "tags"))
+    if fingerprinting() and not (tags.get(acoustid.FINGERPRINT_TAG) or [""])[0]:
+        # Identified by sound once, then the fingerprint lives in the file.
+        hits.append(("no fingerprint", "tags"))
     if not hits:
         return None
     triggered = {}
@@ -968,19 +1054,41 @@ def process_track(path, root, structure, apply_changes, auto_yes, stats):
         triggered.setdefault(word, source)
 
     q_artist, q_title = derive_query(path, tags)
-    if not q_title:
+    old_artist = (tags.get("artist") or [""])[0]
+    old_title = (tags.get("title") or [""])[0]
+
+    # The fingerprint first: what the audio is beats what the file is called.
+    fp = fingerprint_metadata(path, q_artist, q_title)
+    if fp and fp.get("error"):
+        print(f"\n  {os.path.relpath(path, root)}")
+        print(f"  -> skipped, {fp['error']}; rerun later")
+        stats["mb_failed"] += 1
+        stats["mb_failed_run"] = stats.get("mb_failed_run", 0) + 1
+        if stats["mb_failed_run"] >= MB_MAX_CONSECUTIVE_FAILURES:
+            return "mb_down"
+        return None
+    canon = fp["canon"] if fp else None
+    identified = bool(canon)
+
+    if not identified and old_mbid and set(triggered) == {"no fingerprint"}:
+        # Already tagged and clean by name; the sound matched nothing well
+        # enough to overrule that. Just store the fingerprint.
+        if apply_changes:
+            write_tags(path, old_artist, old_title, (tags.get("album") or [""])[0], fingerprint_tags(fp))
+        print(f"  + fingerprint stored, no AcoustID match, existing id kept: {os.path.relpath(path, root)}")
+        stats["fingerprinted"] += 1
+        return None
+
+    if not identified and not q_title:
         log.warning("Skipping '%s' (could not derive a title)", path)
         stats["skipped"] += 1
         return None
 
-    old_artist = (tags.get("artist") or [""])[0]
-    old_title = (tags.get("title") or [""])[0]
-    old_mbid = (tags.get("musicbrainz_trackid") or [""])[0]
-
     # The YouTube title (kept in the title tag or the filename) often says the
-    # audio is a concert recording. Never file that as the studio track.
+    # audio is a concert recording. Never file that as the studio track. (A
+    # fingerprint match knows which recording the audio is, so it is exempt.)
     stem = os.path.splitext(os.path.basename(path))[0]
-    live_hint = next((t for t in (old_title, stem) if looks_live(t, q_title)), "")
+    live_hint = "" if identified else next((t for t in (old_title, stem) if looks_live(t, q_title)), "")
     if live_hint:
         print("\n" + "=" * 78)
         print(f"  {os.path.relpath(path, root)}")
@@ -996,7 +1104,8 @@ def process_track(path, root, structure, apply_changes, auto_yes, stats):
     _, folder_album = locate(root, path, (q_artist, old_artist))
     raw_album = (tags.get("album") or [""])[0] or folder_album
 
-    canon = canonical_metadata(q_artist, q_title, raw_album)
+    if not identified:
+        canon = canonical_metadata(q_artist, q_title, raw_album)
     if canon and canon.get("error"):
         print(f"\n  {os.path.relpath(path, root)}")
         print(f"  -> skipped, MusicBrainz could not be reached ({canon['error']}); rerun later")
@@ -1011,13 +1120,14 @@ def process_track(path, root, structure, apply_changes, auto_yes, stats):
         artist = canon["artist"]
         title = canon["title"]
         options = canon["options"]
-        src = "MusicBrainz"
+        src = f"AcoustID fingerprint (score {fp['score']:.2f}) + MusicBrainz" if identified else "MusicBrainz (by name)"
         mb_ids = {"musicbrainz_trackid": canon.get("mbid", ""), "musicbrainz_artistid": canon.get("artist_id", "")}
     else:
         artist = q_artist
         title = q_title
         options = []
         src = "local (MusicBrainz has no such recording)"
+    mb_ids.update(fingerprint_tags(fp))
 
     if not artist or (is_track_number(artist) and not is_track_number(old_artist)):
         # Never file a track under a number: the artist is unknown, leave the file alone.
@@ -1043,6 +1153,8 @@ def process_track(path, root, structure, apply_changes, auto_yes, stats):
         stats["clean"] += 1
         return None
     mismatch = radical_mismatch(old_artist, old_title, artist, title)
+    reidentified = identified and mismatch
+    mismatch = mismatch and not identified  # the fingerprint knows what the audio is
 
     print("\n" + "=" * 78)
     print(f"  {os.path.relpath(path, root)}")
@@ -1062,6 +1174,11 @@ def process_track(path, root, structure, apply_changes, auto_yes, stats):
         print("  \u26A0\uFE0F  WARNING: original artist/title share no words with this track -")
         print("      the audio may be the WRONG video (e.g. a news clip), not this song.")
         print("      Re-tagging is skipped; verify or delete this file manually.")
+    if reidentified:
+        print(f"  \u26A0\uFE0F  NOTE: the audio is '{artist} - {title}' by fingerprint, not what the file was")
+        print(f"      called ('{old_artist} - {old_title}'). Tagged as what it is; if that song was")
+        print("      wanted, delete this file and the app downloads it again.")
+        stats["reidentified"] += 1
 
     if not apply_changes:
         stats["preview"] += 1
@@ -1129,6 +1246,11 @@ def main():
     print(f"Structure: {structure}  ->  {FOLDER_STRUCTURES[structure]}")
     print(f"Mode: {mode}")
     print(f"Trigger words: {', '.join(TRIGGER_WORDS)}; a file without a MusicBrainz id is always processed")
+    if fingerprinting():
+        print(f"AcoustID: on; files are identified by sound first (matches of {acoustid.MIN_SCORE:.2f} or better), "
+              "by name otherwise; a file without a fingerprint tag is processed")
+    else:
+        print("AcoustID: off (set ACOUSTID_KEY and install fpcalc to identify files by sound); names only")
     if not args.apply:
         print("Hint: run with --apply to actually move + retag files.\n")
 
@@ -1140,7 +1262,7 @@ def main():
     files.sort()
 
     stats = {"applied": 0, "preview": 0, "skipped": 0, "flagged": 0, "unreadable": 0, "errors": 0, "mb_failed": 0,
-             "clean": 0}
+             "clean": 0, "fingerprinted": 0, "reidentified": 0}
     print(f"Scanning {len(files)} audio file(s)...\n")
 
     for path in files:
@@ -1150,7 +1272,7 @@ def main():
                 print("\nQuit requested.")
                 break
             if outcome == "mb_down":
-                print(f"\nMusicBrainz failed {MB_MAX_CONSECUTIVE_FAILURES} times in a row: stopping. "
+                print(f"\nMusicBrainz or AcoustID failed {MB_MAX_CONSECUTIVE_FAILURES} times in a row: stopping. "
                       "Nothing was changed for those files; rerun later.")
                 break
         except KeyboardInterrupt:
@@ -1169,12 +1291,16 @@ def main():
         print(f"  Previewed (dry-run): {stats['preview']}")
     print(f"  Skipped : {stats['skipped']}")
     print(f"  Already clean: {stats['clean']}")
+    if stats["fingerprinted"]:
+        print(f"  Fingerprint stored only: {stats['fingerprinted']} (no AcoustID match, existing id kept)")
+    if stats["reidentified"]:
+        print(f"  Re-identified by sound: {stats['reidentified']} (audio was another song than the name said)")
     print(f"  Flagged : {stats['flagged']}")
     print(f"  Errors  : {stats['errors']}")
     if stats["unreadable"]:
         print(f"  Unreadable files: {stats['unreadable']}")
     if stats["mb_failed"]:
-        print(f"  MusicBrainz unreachable: {stats['mb_failed']} file(s) not touched, rerun later")
+        print(f"  MusicBrainz/AcoustID unreachable: {stats['mb_failed']} file(s) not touched, rerun later")
     return 0
 
 
