@@ -139,12 +139,17 @@ def ask(prompt, default=None):
 
 
 def _smart_title(word):
-    """Capitalise a word but preserve all-caps acronyms (ACDC, ABBA, ...)."""
+    """Capitalise a word but preserve all-caps acronyms (ACDC, ABBA, ...).
+    The first letter is capitalised even behind punctuation: "(tories" -> "(Tories"."""
     if not word:
         return word
     if word.isupper():
         return word
-    return word[0].upper() + word[1:].lower()
+    m = re.match(r"[^\w]*([^\W\d_])", word)  # first letter, behind punctuation only; "2nd" stays "2nd"
+    if not m:
+        return word[:1] + word[1:].lower()
+    i = m.start(1)
+    return word[:i] + word[i].upper() + word[i + 1:].lower()
 
 
 def sanitize_name(name):

@@ -367,6 +367,10 @@ class TestSanitizeFilename(unittest.TestCase):
         from plex_utils import sanitizeFilename
 
         self.assertEqual(sanitizeFilename('AC/DC'), "ACDC")
+        self.assertEqual(sanitizeFilename("Fight Against The System (tories Are Scum)"), "Fight Against The System (Tories Are Scum)")
+        self.assertEqual(sanitizeFilename("(what's the story) morning glory?"), "(What's The Story) Morning Glory")
+        self.assertEqual(sanitizeFilename("[hidden] track (KEK mix)"), "[Hidden] Track (KEK Mix)")
+        self.assertEqual(sanitizeFilename("Benji 303 - 2nd Life"), "Benji 303 - 2nd Life")
         self.assertEqual(sanitizeFilename('Track: "Live"'), "Track Live")
 
     def test_empty_input(self):
