@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.13.0](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.12.2...v0.13.0) (2026-12-14)
+
+
+### Features
+
+* identify files by sound with AcoustID before trusting names; manual override with set_track_id.py ([f49bcff](https://github.com/NyanCod3r/Plex-Track-Manager/commit/f49bcffc68247817cdfe6424f9d80e3b727f2e75))
+
+
+### Bug Fixes
+
+* a track number is never an artist; artists match without a leading The; repair script ([6cd841d](https://github.com/NyanCod3r/Plex-Track-Manager/commit/6cd841d980f38eade85ffe579e705a01ef3942f0))
+* repair numbered tracks from disk, not from Plex's memory; exact title beats the album hint ([a688d68](https://github.com/NyanCod3r/Plex-Track-Manager/commit/a688d68ed821f13947e0c7e6c57806205721da68))
+
 ## [0.12.2](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.12.1...v0.12.2) (2026-12-13)
 
 
