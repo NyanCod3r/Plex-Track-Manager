@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.13.1](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.13.0...v0.13.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* '&' matches 'and' when looking for a track on disk, in Plex and on YouTube ([80fd105](https://github.com/NyanCod3r/Plex-Track-Manager/commit/80fd1053d4c16834d41c48411ecd604f2962c357))
+* a playlist renamed by case or punctuation keeps one folder and one ListenBrainz playlist ([cc2cc57](https://github.com/NyanCod3r/Plex-Track-Manager/commit/cc2cc57cee1d05d9dedb733e3a7fa0682e386a35))
+* a word behind a bracket keeps its capital in file names ((Tories Are Scum), not (tories Are Scum)) ([fdafa3f](https://github.com/NyanCod3r/Plex-Track-Manager/commit/fdafa3f19636e2e15c97556ea014ae832e8aeeeb))
+* scripts never create 'Title (1)' copies; the failure list says why each download failed ([a07f2c7](https://github.com/NyanCod3r/Plex-Track-Manager/commit/a07f2c72b5eff52fac8ace5c1cfd9f4b34942ac1))
+
 ## [0.13.0](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.12.2...v0.13.0) (2026-12-14)
 
 
