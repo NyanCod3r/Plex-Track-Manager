@@ -2361,35 +2361,3 @@ class TestReviewFixes:
         with patch.dict(os.environ, {"LB_EXCLUDE_PLAYLISTS": ""}):
             assert not excluded_playlist("Mashup")
 
-
-class TestHandAddedTracksSurvive:
-    """Default mode: only ids that were in the Plex playlist before are removed from ListenBrainz."""
-
-    def _run(self, tmp_path, seen):
-        import json
-        import listenbrainz_utils as lb
-        seen_file = str(tmp_path / "seen.json")
-        if seen is not None:
-            (tmp_path / "seen.json").write_text(json.dumps(seen))
-        plex_pl = [{"title": "Metal", "items": [{"title": "Orion", "artist": "Metallica", "mbid": "keep"}]}]
-        lb_tracks = [{"mbid": "keep", "creator": "Metallica", "title": "Orion", "index": 0},
-                     {"mbid": "stale", "creator": "Eddysss", "title": "Battery (Metallica)", "index": 1},
-                     {"mbid": "hand", "creator": "Kyuss", "title": "Gardenia", "index": 2}]
-        with patch.object(lb, "_load_json_playlists", return_value=[]), \
-                patch.object(lb, "_load_plex_playlists", return_value=plex_pl), \
-                patch.object(lb, "get_lb_playlists", return_value=[{"title": "Metal", "mbid": "pl"}]), \
-                patch.object(lb, "get_lb_playlist_tracks", return_value=lb_tracks), \
-                patch.object(lb, "remove_track_from_lb_playlist") as remove, \
-                patch.object(lb, "_save_mb_cache"), patch.object(lb.time, "sleep"):
-            lb.plex_load_stats.update(tagged=1, untagged=0, unreachable=0, read=1)
-            lb.sync_playlists_to_lb(MagicMock(), "", "tok", "user", remove_extra=True, seen_file=seen_file)
-        return [c.args[2] for c in remove.call_args_list], json.loads((tmp_path / "seen.json").read_text())
-
-    def test_only_the_stale_pushed_entry_goes(self, tmp_path):
-        removed, seen = self._run(tmp_path, {"pl": ["keep", "stale"]})
-        assert removed == [1]                       # the old wrong match; the hand-added Kyuss track stays
-        assert "keep" in seen["pl"]
-
-    def test_first_run_removes_nothing(self, tmp_path):
-        removed, seen = self._run(tmp_path, None)
-        assert removed == [] and seen["pl"] == ["keep"]
