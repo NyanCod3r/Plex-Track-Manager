@@ -253,8 +253,8 @@ def check_lb_missing_tracks(plex_track_set: set, plex_mbid_set: set, lb_token: s
     for key, titles in by_key.items():
         if len(titles) > 1:
             logging.warning(f"[LB] ListenBrainz has {len(titles)} playlists that are the same name once case and "
-                            f"punctuation are ignored: {', '.join(repr(t) for t in titles)}. Their downloads share one "
-                            f"folder; delete the one that is not your Plex playlist on https://listenbrainz.org/user/{lb_username}/playlists/")
+                            f"punctuation are ignored: {', '.join(repr(t) for t in titles)}. Each has its own folder "
+                            f"under MUSIC_PATH. If they are meant to be one playlist, delete the other on https://listenbrainz.org/user/{lb_username}/playlists/")
 
     for pl in lb_playlists:
         if excluded_playlist(pl["title"]):

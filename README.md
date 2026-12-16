@@ -10,7 +10,7 @@ Plex-Track-Manager syncs your Plex listening habits to ListenBrainz, generates *
 2. **Discover Weekly**: Takes tracks from your ListenBrainz "Weekly Exploration" playlist (max 20 by default).
 3. **Release Radar**: Takes your ListenBrainz fresh releases (last 30 days) and collects the track listings from MusicBrainz. Live albums and live recordings are left out of both playlists.
 4. **Download**: Missing tracks are downloaded from YouTube via yt-dlp (FLAC preferred, MP3 fallback).
-5. **ListenBrainz sync**: Plex playlists are pushed to ListenBrainz. Tracks in your LB playlists that are missing from Plex are downloaded automatically. A playlist renamed in Plex by case or punctuation (`Pool.Side` to `Poolside`) keeps its ListenBrainz playlist and its folder; the log says when the two spellings differ.
+5. **ListenBrainz sync**: Plex playlists are pushed to ListenBrainz. Tracks in your LB playlists that are missing from Plex are downloaded automatically.
 6. **1-Star cleanup**: Tracks you rate 1-star in Plex are deleted from the library, filesystem, and all ListenBrainz playlists they appear in.
 7. **Plex Smart Playlists** automatically pick up the new files based on folder path filters.
 

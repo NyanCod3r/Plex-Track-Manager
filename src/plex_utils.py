@@ -435,31 +435,6 @@ def _quarantine_file(filepath: str, quarantine_dir: str, reason: str) -> str:
         return None
 
 
-def folder_key(name: str) -> str:
-    """Identity of a folder name: lowercase, letters and digits only, so
-    'H4cK1nG' is 'H4ck1nG' and 'Pool.Side' is 'Poolside'. Letters of any script
-    count ('Кино' is not 'Алиса'); a name made only of symbols ('!!!') is its own key."""
-    text = unicodedata.normalize("NFKC", str(name or "")).casefold()
-    return re.sub(r"[\W_]+", "", text) or text.strip()
-
-
-def resolve_folder(parent: str, name: str) -> str:
-    """The folder for `name` under `parent`: the exact one when it exists, else
-    a sibling that is the same name once case and punctuation are ignored, else
-    the exact path (not created). Keeps a renamed playlist, artist or album from
-    getting a second folder next to the one that already holds its files."""
-    exact = os.path.join(parent, name)
-    if os.path.isdir(exact) or not os.path.isdir(parent):
-        return exact
-    key = folder_key(name)
-    for entry in sorted(os.listdir(parent)):
-        if entry != name and folder_key(entry) == key and os.path.isdir(os.path.join(parent, entry)):
-            logging.warning(f"[DOWNLOAD] Using existing folder '{entry}' for '{name}' (same name once case and "
-                            f"punctuation are ignored); rename the folder or the playlist if that is wrong")
-            return os.path.join(parent, entry)
-    return exact
-
-
 def sanitizeFolderName(name: str) -> str:
     """Filesystem-safe folder name that preserves original case and dots.
 
@@ -529,7 +504,7 @@ def ensure_local_files(tracks: list, playlist_name: str, music_path: str):
     download_queue = []
     queued_paths = set()
     safe_playlist = sanitizeFolderName(playlist_name)
-    playlist_folder = resolve_folder(music_path, safe_playlist)
+    playlist_folder = os.path.join(music_path, safe_playlist)
     quarantine_dir = os.environ.get("QUARANTINE_PATH", "").strip() or os.path.join(music_path, "_quarantine")
 
     for track in tracks:
@@ -541,8 +516,8 @@ def ensure_local_files(tracks: list, playlist_name: str, music_path: str):
         safe_album = sanitizeFilename(album_name)
         safe_track = sanitizeFilename(track_name)
 
-        artist_folder = resolve_folder(playlist_folder, safe_artist)
-        album_folder = resolve_folder(artist_folder, safe_album)
+        artist_folder = os.path.join(playlist_folder, safe_artist)
+        album_folder = os.path.join(artist_folder, safe_album)
 
         prefer_flac = (os.environ.get("PREFER_FLAC") or "true").lower() in ["true", "1", "yes"]
         file_ext = "flac" if prefer_flac else "mp3"

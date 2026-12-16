@@ -2197,25 +2197,7 @@ class TestDuplicatesAndFailureReasons:
         assert _ytdlp_error(P()) == ""
 
 
-class TestRenamedPlaylistsKeepOneFolder:
-    """A playlist renamed in Plex by case or punctuation keeps its folder and its ListenBrainz playlist."""
-
-    def test_resolve_folder_reuses_the_case_variant(self, tmp_path):
-        from plex_utils import resolve_folder
-        (tmp_path / "H4cK1nG").mkdir()
-        assert resolve_folder(str(tmp_path), "H4ck1nG") == str(tmp_path / "H4cK1nG")
-        assert resolve_folder(str(tmp_path), "Poolside") == str(tmp_path / "Poolside")  # nothing similar: exact path
-        (tmp_path / "Pool.Side").mkdir()
-        assert resolve_folder(str(tmp_path), "Poolside") == str(tmp_path / "Pool.Side")
-        (tmp_path / "Poolside").mkdir()
-        assert resolve_folder(str(tmp_path), "Poolside") == str(tmp_path / "Poolside")  # exact wins once it exists
-
-    def test_plex_playlist_matches_the_lb_playlist_spelled_differently(self):
-        from listenbrainz_utils import _match_playlists
-        lb = [{"title": "H4cK1nG", "mbid": "a"}, {"title": "Pool.Side", "mbid": "b"}, {"title": "Metal", "mbid": "c"}]
-        got = _match_playlists(["H4ck1nG", "Poolside", "Metal", "Neon.Sunset"], lb)
-        assert got == {"H4ck1nG": "a", "Poolside": "b", "Metal": "c"}  # Neon.Sunset is new: created, not matched
-
+class TestDedupeStaysInOneFolder:
     def test_dedupe_never_crosses_folders(self, tmp_path):
         import importlib.util
         spec = importlib.util.spec_from_file_location(
@@ -2298,15 +2280,7 @@ class TestReviewFixes:
 
     def test_non_latin_names_are_not_all_the_same(self, tmp_path):
         import importlib.util
-        from plex_utils import resolve_folder, folder_key
-        from listenbrainz_utils import _match_playlists
         import acoustid_client
-        for name in ("Кино", "!!!", "日本語"):
-            (tmp_path / name).mkdir()
-        assert resolve_folder(str(tmp_path), "ДДТ") == str(tmp_path / "ДДТ")
-        assert resolve_folder(str(tmp_path), "кино") == str(tmp_path / "Кино")
-        assert folder_key("H4cK1nG") == folder_key("H4ck1nG") and folder_key("Pool.Side") == folder_key("Poolside")
-        assert _match_playlists(["Русский рок"], [{"title": "日本語", "mbid": "x"}]) == {}
         assert acoustid_client._key("蒸気の波") != acoustid_client._key("行います")
 
         def load(name):
