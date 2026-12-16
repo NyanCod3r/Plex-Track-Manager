@@ -1143,6 +1143,26 @@ def _load_plex_playlists(plex, music_path: str = "", plex_music_path: str = "", 
 _LB_SYNC_EXCLUDED = {"Discover Weekly", "Release Radar"}
 
 
+def _load_seen(path: str) -> dict:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_seen(path: str, seen: dict) -> None:
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(seen, fh)
+        os.replace(tmp, path)
+    except Exception as exc:
+        logging.warning(f"[LB] Could not save '{path}': {exc}")
+
+
 def excluded_playlist(title: str) -> bool:
     """True for a playlist named in LB_EXCLUDE_PLAYLISTS (comma-separated, case and
     punctuation ignored): it is never pushed to ListenBrainz and nothing is downloaded
@@ -1184,7 +1204,7 @@ def _match_playlists(plex_titles, lb_playlists) -> Dict[str, str]:
 def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: str, mb_cache_file: str = "",
                          unmatched_file: str = "", remove_extra: bool = False, dry_run: bool = False,
                          music_path: str = "", plex_music_path: str = "", only: Optional[Set[str]] = None,
-                         delete_live: bool = False, tag_cache_file: str = "") -> dict:
+                         delete_live: bool = False, tag_cache_file: str = "", seen_file: str = "") -> dict:
     """
     Sync Plex playlists (from JSON + live Plex) to ListenBrainz.
     Creates missing playlists and adds missing tracks to existing ones.
@@ -1194,6 +1214,11 @@ def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: 
     this process reach the files (plex_music_path maps Plex's paths to local
     ones), else through the Plex server (cached in tag_cache_file); a file
     without an id falls back to a MusicBrainz name lookup.
+    seen_file: when given, the ids each Plex playlist has held are remembered there,
+    and removal is limited to ListenBrainz entries with such an id: entries this
+    app pushed and that left the Plex playlist since (the file was re-identified,
+    or the track was taken out). An entry you added on ListenBrainz yourself was
+    never in the Plex playlist, so it is kept and downloaded.
     remove_extra=True also removes ListenBrainz tracks that are not in the Plex
     playlist, making Plex the source of truth (the app's cycle never does this;
     tools/scripts/sync_playlists_to_lb.py does). dry_run only reports.
@@ -1237,6 +1262,7 @@ def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: 
         return {"created": 0, "updated": 0, "skipped": 0, "errors": 1, "added": 0, "removed": 0, "unreachable": 0}
 
     created = updated = skipped = errors = added_total = removed_total = unidentified_total = 0
+    seen = _load_seen(seen_file) if seen_file else None
     live_total = deleted_total = 0
     scan_folders = []
 
@@ -1274,10 +1300,16 @@ def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: 
                 unidentified_total += len(unidentified)
 
                 extra = []
+                was_in_plex = None
+                if seen is not None:
+                    was_in_plex = set(seen.get(mbid, []))
+                    seen[mbid] = sorted(was_in_plex | want_mbids)
                 if remove_extra:
                     for t in lb_tracks:
                         if t["mbid"] in want_mbids:
                             continue
+                        if was_in_plex is not None and t["mbid"] not in was_in_plex:
+                            continue  # never in the Plex playlist: added on ListenBrainz by hand, to be downloaded
                         if (_normalize(t["creator"]), _normalize(t["title"])) in want_names_without_id:
                             continue
                         keeper = _protected_by_unidentified(t, unidentified)
@@ -1351,6 +1383,8 @@ def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: 
                 deleted_total += n
                 scan_folders.extend(folders)
 
+    if seen is not None and not dry_run:
+        _save_seen(seen_file, seen)
     logging.info(f"{tag} Sync done - created: {created}, updated: {updated}, unchanged: {skipped}, errors: {errors}, "
                  f"tracks added: {added_total}, removed: {removed_total}"
                  + (f", live recordings replaced by the studio track: {live_total}" if live_total else "")

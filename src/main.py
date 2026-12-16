@@ -201,11 +201,14 @@ def main():
 
             if lb_token:
                 log_step(4, total_steps, "Plex playlists \u2192 ListenBrainz")
-                # Mirror (default): ListenBrainz entries that are no longer in the Plex playlist are removed,
-                # so an old wrong match is not downloaded "back" by step 5 every cycle. LB_MIRROR=false keeps them.
-                mirror = (os.environ.get("LB_MIRROR") or "true").lower() in ("true", "1", "yes")
+                # Default: a ListenBrainz entry is removed only when its id was in the Plex playlist before and
+                # is not any more (pushed by this app, then the file was re-identified or taken out). A track you
+                # add on ListenBrainz was never in the Plex playlist: it stays, and step 5 downloads it.
+                # LB_MIRROR=true removes everything that is not in the Plex playlist.
+                mirror = (os.environ.get("LB_MIRROR") or "false").lower() in ("true", "1", "yes")
+                seen_file = os.path.join(os.path.dirname(mb_cache_file) or ".", "lb_playlist_ids.json")
                 sync_playlists_to_lb(plex, plex_json_path, lb_token, lb_username, mb_cache_file, unmatched_tracks_file,
-                                     remove_extra=mirror,
+                                     remove_extra=True, seen_file="" if mirror else seen_file,
                                      music_path=music_path, plex_music_path=os.environ.get("PLEX_MUSIC_PATH", ""))
                 log_step(5, total_steps, "ListenBrainz playlists \u2192 Plex downloads")
                 plex_track_set = build_plex_track_set(plex)
