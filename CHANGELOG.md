@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.13.2](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.13.1...v0.13.2) (2026-12-16)
+
+
+### Bug Fixes
+
+* junk words are stripped as whole words in brackets or at the end only; matchers spell symbols like file names ([6d5fdc9](https://github.com/NyanCod3r/Plex-Track-Manager/commit/6d5fdc9f97ac8d3f49e30eb67269caf01a831b01))
+
 ## [0.13.1](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.13.0...v0.13.1) (2026-12-16)
 
 
