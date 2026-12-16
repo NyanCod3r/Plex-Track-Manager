@@ -2225,3 +2225,22 @@ class TestRenamedPlaylistsKeepOneFolder:
         assert dedupe.norm_key(a, root) != dedupe.norm_key(b, root)
         c = os.path.join(root, "Neon.Sunset", "X", "Y", "X - Song (1).flac")
         assert dedupe.norm_key(a, root) == dedupe.norm_key(c, root)
+
+
+class TestAmpersandIsAnd:
+    """'Supa Scoopa & Mighty Scoop' is the file 'Kyuss - Supa Scoopa and Mighty Scoop.flac', the Plex title
+    'Supa Scoopa and Mighty Scoop' and the YouTube video of that name."""
+
+    def test_normalisers_agree(self):
+        from plex_utils import normalize_for_matching, _youtube_title_score, sanitizeFilename
+        from listenbrainz_utils import _normalize
+        assert normalize_for_matching("Supa Scoopa & Mighty Scoop") == normalize_for_matching("Supa Scoopa and Mighty Scoop")
+        assert _normalize("Supa Scoopa & Mighty Scoop") == _normalize("Supa Scoopa And Mighty Scoop")
+        assert normalize_for_matching("A&E Dept") == normalize_for_matching("A+E Dept") == normalize_for_matching("AandE Dept")
+        assert normalize_for_matching(sanitizeFilename("Supa Scoopa & Mighty Scoop")) == normalize_for_matching("Supa Scoopa & Mighty Scoop")
+        assert _youtube_title_score("Kyuss - Supa Scoopa and Mighty Scoop", "Kyuss", "Supa Scoopa & Mighty Scoop") >= 0.7
+
+    def test_existing_file_with_and_is_found(self, tmp_path):
+        from plex_utils import find_track_in_directory
+        (tmp_path / "Kyuss - Supa Scoopa and Mighty Scoop.flac").write_bytes(b"")
+        assert find_track_in_directory(str(tmp_path), "Supa Scoopa & Mighty Scoop") is not None

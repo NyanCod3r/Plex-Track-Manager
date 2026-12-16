@@ -573,7 +573,7 @@ def _release_group_key(rec_release):
 
 
 def _normalize_text(text):
-    return re.sub(r"[^a-z0-9]+", " ", str(text or "").lower()).strip()
+    return re.sub(r"[^a-z0-9]+", " ", str(text or "").lower().replace("&", "and").replace("+", "and")).strip()
 
 
 # Words that mark a recording as a variant of the song, not the song itself.

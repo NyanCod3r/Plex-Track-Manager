@@ -618,7 +618,9 @@ def normalize_for_matching(text: str) -> str:
     """
     if not text:
         return ""
-    normalized = text.lower()
+    # File names spell "&" as "and" (sanitizeFilename), so the matcher must too: "Supa Scoopa & Mighty Scoop"
+    # is the file "Supa Scoopa and Mighty Scoop.flac"; "A&E" or "A+E" is the folder "AandE".
+    normalized = text.lower().replace("&", "and").replace("+", "and")
     normalized = re.sub(r"[^\w\s]", "", normalized)
     for char in '/\\-_.,:;()[]\'\"':
         normalized = normalized.replace(char, "")

@@ -142,7 +142,7 @@ def _normalize(text: str) -> str:
     """Lower-case words only: punctuation goes, typographic or not ("Surfin’ Bird" == "Surfin' Bird")."""
     if not text:
         return ""
-    t = re.sub(r"[^\w\s]+", "", str(text).lower().replace("_", ""))
+    t = re.sub(r"[^\w\s]+", "", str(text).lower().replace("_", "").replace("&", "and").replace("+", "and"))
     return " ".join(t.split())
 
 
