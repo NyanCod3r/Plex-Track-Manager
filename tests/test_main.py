@@ -2335,3 +2335,13 @@ class TestReviewFixes:
         with patch.dict(os.environ, {"LB_EXCLUDE_PLAYLISTS": ""}):
             assert not excluded_playlist("Mashup")
 
+
+
+def test_the_built_dockerfile_installs_fpcalc():
+    """CI builds src/Dockerfile. It must install chromaprint (fpcalc) and stay identical to the root Dockerfile."""
+    root = os.path.join(os.path.dirname(__file__), "..")
+    built = open(os.path.join(root, "src", "Dockerfile")).read()
+    assert "chromaprint" in built
+    assert built == open(os.path.join(root, "Dockerfile")).read()
+    workflow = open(os.path.join(root, ".github", "workflows", "build.yaml")).read()
+    assert "file: ./src/Dockerfile" in workflow

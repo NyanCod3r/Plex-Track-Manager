@@ -10,7 +10,7 @@ WORKDIR /app
 COPY . .
 
 # Install dependencies
-RUN apk add --no-cache ffmpeg
+RUN apk add --no-cache ffmpeg chromaprint
 RUN pip install -r /app/src/requirements.txt
 
 # Print ASCII art with release version
@@ -18,6 +18,8 @@ RUN echo "╔══════════════════════�
     echo "║       PLEX  TRACK  MANAGER                    ║" >> /ascii_art.txt && \
     echo "╚═══════════════════════════════════════════════╝" >> /ascii_art.txt && \
     echo "Release Version: ${RELEASE_VERSION}" >> /ascii_art.txt
+
+RUN mkdir -p /data
 
 # Run the main script
 CMD ["sh", "-c", "cat /ascii_art.txt && python /app/src/main.py"]
