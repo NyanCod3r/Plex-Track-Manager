@@ -130,8 +130,13 @@ def main(argv=None):
     if not san.write_tags(path, artist, title, album, mb_ids):
         print("tag write failed, file left where it is")
         return 1
-    moved = san.move_file(path, target, base=base if inside else None)
-    print(f"  tagged and moved to {moved}")
+    try:
+        moved = san.move_file(path, target, base=base if inside else None)
+    except FileExistsError:
+        print(f"  tagged, but not moved: {target} already exists. Keep one of the two and delete the other.")
+        moved = path
+    else:
+        print(f"  tagged and moved to {moved}")
     if args.submit:
         user_key = os.environ.get("ACOUSTID_USER_KEY", "").strip()
         if not fp or acoustid is None or not acoustid.api_key():

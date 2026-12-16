@@ -56,7 +56,7 @@ A file is touched when it has no `musicbrainz_trackid` tag (every file the app d
 
 When MusicBrainz knows the recording, its recording, artist and release-group ids are written into the tags (`musicbrainz_trackid`, `musicbrainz_artistid`, `musicbrainz_releasegroupid`). The app writes the same tags to every file it downloads and uses them to recognise a track by id instead of by name, so this script is what gives files from other sources (rips, old downloads, hand-copied folders) the same treatment. An album that is a known release is shown as `[verified]` and takes its MusicBrainz spelling, so `Vol. 4 (2009 Remastered Version)` becomes `Vol 4`; `[keep]` means MusicBrainz did not recognise the album and it was left as is. MusicBrainz sheds load with `503 busy` answers even at 1 request per second; the script waits the second it asks for and tries again, up to eight times, which clears nearly all of them. When MusicBrainz still cannot be reached the file is skipped and counted, never retagged from local data, and the run stops after three such files in a row; rerun later.
 
-Its naming rules are the same ones the app uses when it downloads, and the test suite checks that they stay identical (see [PROCESS_FLOW.md](../../PROCESS_FLOW.md), rules M2 and M6 to M9). A track without a real album goes to `Artist/Single/`. Folders emptied by a move are removed.
+Its naming rules are the same ones the app uses when it downloads, and the test suite checks that they stay identical (see [PROCESS_FLOW.md](../../PROCESS_FLOW.md), rules M2 and M6 to M9). A track without a real album goes to `Artist/Single/`. Folders emptied by a move are removed. When the clean path is already taken by another file, the file is retagged but not moved and reported as a duplicate; no `Title (1).flac` is ever created. `dedupe_music.py` removes such duplicates.
 
 ```bash
 python3 sanitize_tracks.py                      # interactive dry run
@@ -108,7 +108,7 @@ python3 merge_duplicate_folders.py          # pick a playlist folder from a menu
 
 ### dedupe_music.py
 
-Finds tracks whose full relative path is the same once case and punctuation are ignored, and keeps one copy. Prefers the file without `_` and with the shorter name. A `.flac` and an `.mp3` of the same song are not treated as duplicates.
+Finds tracks whose full relative path is the same once case, punctuation and a copy suffix such as ` (1)` are ignored, and keeps one copy. Prefers the file without `_`, without the copy suffix, and with the shorter name. A `.flac` and an `.mp3` of the same song are not treated as duplicates. Names only: the audio is not compared, so a `Title (1).flac` that is really a different recording goes too.
 
 ```bash
 python3 dedupe_music.py
@@ -149,7 +149,7 @@ python3 plex_rate_playlist.py --playlist "Covers" --stars 1 --dry-run
 
 Undoes one mistake of sanitizer versions before 2026-12-13: a file named `26 - Out Of Time.flac` or `04 - Love Theme.mp3` was read as artist `26` or `04`, its artist tag overwritten with the number and the file moved to `<playlist>/26/<album>/`. This script walks the music folder for files sitting in such numbered folders, finds their real artist, retags them (with the MusicBrainz ids when the recording is known) and moves them to `<playlist>/<Artist>/<Album>/<Artist> - <Title>.ext`, where the sanitizer puts files. The artist comes from the sound first, when AcoustID is set up and the fingerprint matches with a score of 0.9 or better; otherwise from the file's own tags when a real one is left there; otherwise from Plex, either the entry Plex still holds for the file's old path or another copy of the same song in the same playlist folder, on the same album when the album is known; otherwise from MusicBrainz, as the one artist credited for that title on the release the album folder names. A file whose artist cannot be found this way is listed and left alone, so you can tag it by hand.
 
-A file that is another copy of a track Plex already has in that playlist (typically an MP3 next to the FLAC of the same song) is reported as a duplicate. With `--delete-duplicates` it is deleted instead of moved.
+A file that is another copy of a track Plex already has in that playlist, or whose repaired path already exists on disk because the app downloaded the track again while the numbered file was misfiled, is reported as a duplicate. With `--delete-duplicates` it is deleted instead of moved.
 
 Run it where the music files are, the same way as `sanitize_tracks.py`: `--root` defaults to `MUSIC_PATH`. `PLEX_URL` and `PLEX_TOKEN` are optional but find far more; `--plex-root` is the music folder as Plex sees it (default `PLEX_MUSIC_PATH` or `/music`).
 

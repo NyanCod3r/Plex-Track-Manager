@@ -5,8 +5,10 @@ dedupe_music.py - Remove duplicate tracks (same artist+title, different naming).
 The app and the sanitize script previously used different naming conventions
 (case, "/" vs "_", title-case), so the same track got downloaded twice.
 
-Groups files by a normalized full path (lowercase, non-alphanumeric stripped)
-and keeps one copy of each group.
+Groups files by a normalized full path (lowercase, non-alphanumeric stripped,
+a trailing copy suffix such as " (1)" removed) and keeps one copy of each
+group, preferring the file without the suffix. Names only: the audio is not
+compared.
 
 Usage:
     python3 dedupe_music.py             # dry-run (preview only)
@@ -20,10 +22,17 @@ import re
 AUDIO_EXTS = (".flac", ".mp3")
 
 
+COPY_SUFFIX = re.compile(r"\s*\(\d{1,2}\)$")
+
+
 def norm_key(path, root):
-    """Normalized identity: path relative to root, lowercase, non-alphanumeric removed."""
+    """Normalized identity: path relative to root, lowercase, non-alphanumeric
+    removed, with a copy suffix like "Artist - Title (1).flac" stripped so the
+    copy groups with the original."""
     rel = os.path.relpath(path, root)
-    return re.sub(r"[^a-z0-9]", "", rel.lower())
+    stem, ext = os.path.splitext(rel)
+    stem = COPY_SUFFIX.sub("", stem)
+    return re.sub(r"[^a-z0-9]", "", (stem + ext).lower())
 
 
 def keep_score(path):
@@ -32,6 +41,8 @@ def keep_score(path):
     score = 0
     if "_" in name:
         score += 1000  # old convention used '_' for '/'
+    if COPY_SUFFIX.search(os.path.splitext(name)[0]):
+        score += 500  # "Title (1).flac" goes, "Title.flac" stays
     score += len(name)
     return score
 

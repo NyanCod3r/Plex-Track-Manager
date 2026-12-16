@@ -265,6 +265,8 @@ def main(argv=None):
             mb_ids.update({"musicbrainz_trackid": canon["mbid"], "musicbrainz_artistid": canon["artist_id"],
                            "musicbrainz_releasegroupid": opt["rg_id"] if opt else ""})
         target = san.build_new_path(base, "artist_album", artist, title, album, ext)
+        if not copy and os.path.exists(target) and os.path.abspath(target) != os.path.abspath(path):
+            copy = target  # the app already downloaded this track again while the numbered file was misfiled
         print(f"    artist: {artist}  (from {how})")
         print(f"    -> {os.path.relpath(target, root)}" + ("" if mb_ids.get("musicbrainz_trackid") else "  (no MusicBrainz id found)"))
         if copy:

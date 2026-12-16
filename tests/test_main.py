@@ -2130,3 +2130,65 @@ class TestAcoustID(unittest.TestCase):
             self.assertEqual(ids["musicbrainz_releasegroupid"], "rg-fill")
             self.assertEqual(ids["acoustid_fingerprint"], "AQADgonch")
             submit.assert_called_once_with(300, "AQADgonch", "0f3a7a2e-1b2c-4d5e-8f90-123456789abc", "u")
+
+
+class TestDuplicatesAndFailureReasons:
+    """Scripts never invent "Title (1).flac" names; the app says why a download failed."""
+
+    def test_move_file_refuses_to_overwrite_or_number_a_copy(self, tmp_path):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "san", os.path.join(os.path.dirname(__file__), "..", "tools", "scripts", "sanitize_tracks.py"))
+        san = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(san)
+        a = tmp_path / "A" / "x.flac"
+        b = tmp_path / "B" / "x.flac"
+        a.parent.mkdir(); b.parent.mkdir()
+        a.write_bytes(b"one"); b.write_bytes(b"two")
+        import pytest
+        with pytest.raises(FileExistsError):
+            san.move_file(str(a), str(b), base=str(tmp_path))
+        assert a.read_bytes() == b"one" and b.read_bytes() == b"two"
+        assert not list(tmp_path.glob("**/x (1).flac"))
+
+    def test_dedupe_groups_the_numbered_copy_with_the_original(self, tmp_path):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "dedupe", os.path.join(os.path.dirname(__file__), "..", "tools", "scripts", "dedupe_music.py"))
+        dedupe = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(dedupe)
+        root = str(tmp_path)
+        orig = os.path.join(root, "Metal", "Pantera", "Cowboys From Hell", "Pantera - Cowboys From Hell.flac")
+        copy = os.path.join(root, "Metal", "Pantera", "Cowboys From Hell", "Pantera - Cowboys From Hell (1).flac")
+        assert dedupe.norm_key(orig, root) == dedupe.norm_key(copy, root)
+        assert dedupe.keep_score(copy) > dedupe.keep_score(orig)
+        # a real "(1)" in a title that is not a copy suffix is left alone
+        assert dedupe.norm_key(os.path.join(root, "X - Part (1 of 2).flac"), root) != \
+            dedupe.norm_key(os.path.join(root, "X - Part.flac"), root)
+
+    def test_failure_summary_names_the_reason(self):
+        import plex_utils
+        from plex_utils import reset_stats, track_download_failure, _ytdlp_error
+        reset_stats()
+        track_download_failure("Metal", "Pantera", "Cowboys From Hell", "quarantined: duration mismatch (expected ~245s, got ~601s)")
+        track_download_failure("Metal", "D.F.A.", "Pantera", "no YouTube video matched the title")
+        assert plex_utils.download_stats["failed_tracks"][0]["reason"].startswith("quarantined")
+        from plex_utils import print_sync_recap
+        import logging as _logging
+        lines = []
+        orig = _logging.info
+        try:
+            _logging.info = lambda msg, *a, **k: lines.append(str(msg))
+            print_sync_recap()
+        finally:
+            _logging.info = orig
+        text = "\n".join(lines)
+        assert "Pantera - Cowboys From Hell  (quarantined: duration mismatch" in text
+        assert "D.F.A. - Pantera  (no YouTube video matched the title)" in text
+
+        class P:
+            returncode = 1
+            stderr = "WARNING: something\nERROR: [youtube] dQw4w9WgXcQ: Video unavailable. This video is private"
+        assert _ytdlp_error(P()) == "Video unavailable. This video is private"
+        P.returncode = 0
+        assert _ytdlp_error(P()) == ""

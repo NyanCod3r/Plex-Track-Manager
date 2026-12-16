@@ -1036,6 +1036,20 @@ def write_audio_metadata(filepath: str, artist: str, title: str, album: str = ""
         return False
 
 
+def _ytdlp_error(proc) -> str:
+    """The last ERROR line yt-dlp printed, shortened, or "" when it succeeded.
+    This is what the failure list shows ("Video unavailable", "Sign in to confirm
+    you're not a bot", "Requested format is not available"...)."""
+    if proc.returncode == 0:
+        return ""
+    lines = [ln.strip() for ln in (proc.stderr or "").splitlines() if ln.strip()]
+    errors = [ln for ln in lines if ln.startswith("ERROR")] or lines
+    if not errors:
+        return f"yt-dlp exit code {proc.returncode}"
+    msg = re.sub(r"^ERROR:\s*(\[[^\]]*\]\s*)?([A-Za-z0-9_-]{11}:\s*)?", "", errors[-1])  # drop "ERROR: [youtube] id: "
+    return msg[:120]
+
+
 def download_track(output_folder: str, track_name: str, artist_name: str, expected_filepath: str, playlist_name: str = "Unknown", album_name: str = "", expected_duration=None, quarantine_dir: str = None, mb_ids: dict = None):
     """
     Download a single track using YouTube search + yt-dlp.
@@ -1060,9 +1074,10 @@ def download_track(output_folder: str, track_name: str, artist_name: str, expect
     youtube_url = search_youtube_for_track(artist_name, track_name)
     if not youtube_url:
         logging.error(f"\U0000274C [{playlist_name}] No YouTube result for '{artist_name} - {track_name}'")
-        track_download_failure(playlist_name, artist_name, track_name)
+        track_download_failure(playlist_name, artist_name, track_name, "no YouTube video matched the title")
         return False
 
+    last_error = ""
     try:
         output_filename = f"{sanitizeFilename(artist_name)} - {sanitizeFilename(track_name)}.%(ext)s"
         output_path = os.path.join(output_folder, output_filename)
@@ -1080,6 +1095,7 @@ def download_track(output_folder: str, track_name: str, artist_name: str, expect
         logging.debug(f"\U0001F4E5 [{playlist_name}] Downloading '{artist_name} - {track_name}'...")
         capture = ytdlp_log_level != "DEBUG"
         proc = subprocess.run(cmd, capture_output=capture, text=True, timeout=300)
+        last_error = _ytdlp_error(proc)
 
         if proc.returncode == 0:
             new_audio = _check_new_audio_files(output_folder, files_before)
@@ -1092,7 +1108,7 @@ def download_track(output_folder: str, track_name: str, artist_name: str, expect
                         ok, reason, fp_tags = _fingerprint_check(filepath, artist_name, track_name, mb_ids)
                     if not ok:
                         _quarantine_file(filepath, quarantine_dir, reason)
-                        track_download_failure(playlist_name, artist_name, track_name)
+                        track_download_failure(playlist_name, artist_name, track_name, f"quarantined: {reason}")
                         return False
                     write_audio_metadata(filepath, artist_name, track_name, album_name, dict(mb_ids or {}, **fp_tags))
                     logging.debug(f"\U00002705 [{playlist_name}] Downloaded: {f}")
@@ -1107,6 +1123,7 @@ def download_track(output_folder: str, track_name: str, artist_name: str, expect
             )
             cmd_mp3.append(youtube_url)
             proc_mp3 = subprocess.run(cmd_mp3, capture_output=capture, text=True, timeout=300)
+            last_error = _ytdlp_error(proc_mp3) or last_error
             if proc_mp3.returncode == 0:
                 new_audio = _check_new_audio_files(output_folder, files_before)
                 if new_audio:
@@ -1118,7 +1135,7 @@ def download_track(output_folder: str, track_name: str, artist_name: str, expect
                             ok, reason, fp_tags = _fingerprint_check(filepath, artist_name, track_name, mb_ids)
                         if not ok:
                             _quarantine_file(filepath, quarantine_dir, reason)
-                            track_download_failure(playlist_name, artist_name, track_name)
+                            track_download_failure(playlist_name, artist_name, track_name, f"quarantined: {reason}")
                             return False
                         write_audio_metadata(filepath, artist_name, track_name, album_name, dict(mb_ids or {}, **fp_tags))
                         logging.debug(f"\U00002705 [{playlist_name}] Downloaded (MP3 fallback): {f}")
@@ -1127,11 +1144,14 @@ def download_track(output_folder: str, track_name: str, artist_name: str, expect
 
     except subprocess.TimeoutExpired:
         logging.error(f"\U0000274C [{playlist_name}] Download timeout for '{artist_name} - {track_name}'")
+        last_error = "download timed out after 300s"
     except Exception as e:
         logging.error(f"\U0000274C [{playlist_name}] Download error for '{artist_name} - {track_name}': {e}")
+        last_error = f"error: {e}"
 
-    logging.error(f"\U0000274C [{playlist_name}] All download methods failed for '{artist_name} - {track_name}'")
-    track_download_failure(playlist_name, artist_name, track_name)
+    logging.error(f"\U0000274C [{playlist_name}] All download methods failed for '{artist_name} - {track_name}'"
+                  + (f": {last_error}" if last_error else ""))
+    track_download_failure(playlist_name, artist_name, track_name, last_error or "yt-dlp produced no audio file")
     return False
 
 
@@ -1275,10 +1295,11 @@ def track_download_success(playlist="", artist="", track=""):
         download_stats["downloaded_tracks"].append({"playlist": playlist, "artist": artist, "track": track})
 
 
-def track_download_failure(playlist="", artist="", track=""):
+def track_download_failure(playlist="", artist="", track="", reason=""):
     download_stats["downloads_failed"] += 1
     if playlist and artist and track:
-        download_stats["failed_tracks"].append({"playlist": playlist, "artist": artist, "track": track})
+        download_stats["failed_tracks"].append({"playlist": playlist, "artist": artist, "track": track,
+                                                "reason": reason})
 
 
 def track_deletion_success(library="", artist="", track=""):
@@ -1323,7 +1344,8 @@ def print_sync_recap(elapsed: float = None):
         for playlist, entries in by_playlist.items():
             lines.append(f"  \U0000274C [{playlist}] Failed:")
             for e in entries:
-                lines.append(f"     - {e['artist']} - {e['track']}")
+                why = f"  ({e['reason']})" if e.get("reason") else ""
+                lines.append(f"     - {e['artist']} - {e['track']}{why}")
 
     if download_stats["deleted_tracks"]:
         lines.append("")

@@ -1015,15 +1015,14 @@ def remove_empty_parents(path, stop_at):
 
 
 def move_file(src, dst, base=None):
+    """Move src to dst. Raises FileExistsError when dst is already another file:
+    two files that sanitise to the same name are the same track, and the caller
+    decides what to do with the duplicate. A "name (1).flac" copy is never made."""
     if os.path.abspath(src) == os.path.abspath(dst):
         return src
-    os.makedirs(os.path.dirname(dst), exist_ok=True)
     if os.path.exists(dst):
-        stem, ext = os.path.splitext(dst)
-        i = 1
-        while os.path.exists(f"{stem} ({i}){ext}"):
-            i += 1
-        dst = f"{stem} ({i}){ext}"
+        raise FileExistsError(dst)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
     shutil.move(src, dst)
     if base:
         remove_empty_parents(os.path.dirname(src), base)
@@ -1205,6 +1204,11 @@ def process_track(path, root, structure, apply_changes, auto_yes, stats):
     ok = write_tags(path, artist, title, album, mb_ids)
     try:
         moved = move_file(path, new_path, base)
+    except FileExistsError:
+        stats["duplicates"] += 1
+        print(f"  -> not moved: '{os.path.relpath(new_path, root)}' already exists, this file is a duplicate of it"
+              " (dedupe_music.py removes duplicates)")
+        return None
     except Exception as exc:
         log.warning("Failed to move '%s': %s", path, exc)
         stats["errors"] += 1
@@ -1267,7 +1271,7 @@ def main():
     files.sort()
 
     stats = {"applied": 0, "preview": 0, "skipped": 0, "flagged": 0, "unreadable": 0, "errors": 0, "mb_failed": 0,
-             "clean": 0, "fingerprinted": 0, "reidentified": 0}
+             "clean": 0, "fingerprinted": 0, "reidentified": 0, "duplicates": 0}
     print(f"Scanning {len(files)} audio file(s)...\n")
 
     for path in files:
@@ -1301,6 +1305,8 @@ def main():
     if stats["reidentified"]:
         print(f"  Re-identified by sound: {stats['reidentified']} (audio was another song than the name said)")
     print(f"  Flagged : {stats['flagged']}")
+    if stats["duplicates"]:
+        print(f"  Duplicates: {stats['duplicates']} file(s) whose clean name is already taken; not moved, run dedupe_music.py")
     print(f"  Errors  : {stats['errors']}")
     if stats["unreadable"]:
         print(f"  Unreadable files: {stats['unreadable']}")
