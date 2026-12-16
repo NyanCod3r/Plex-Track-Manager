@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.13.3](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.13.2...v0.13.3) (2026-12-16)
+
+
+### Bug Fixes
+
+* a track added on ListenBrainz is downloaded, not removed; only stale entries pushed from Plex are removed ([38bc32a](https://github.com/NyanCod3r/Plex-Track-Manager/commit/38bc32a4df93b924ad9d18373245232a024ac5fd))
+* folders and playlists are matched by their exact name again ([7d95cd6](https://github.com/NyanCod3r/Plex-Track-Manager/commit/7d95cd6845139662ef32e0c251d2735522a33f73))
+* names in any script keep their identity; ListenBrainz mirrors Plex; existing files found in any album folder ([6d50dfe](https://github.com/NyanCod3r/Plex-Track-Manager/commit/6d50dfeae1ebc5739462c640bd8cc4155de5628e))
+* the cycle is additive on ListenBrainz again, as documented; removals stay in the rectifier script ([1d95a78](https://github.com/NyanCod3r/Plex-Track-Manager/commit/1d95a789222765944d48b1cbff53d73b7b1e63ef))
+
 ## [0.13.2](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.13.1...v0.13.2) (2026-12-16)
 
 
