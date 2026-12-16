@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import re
+import unicodedata
 import shutil
 import subprocess
 import sys
@@ -86,10 +87,33 @@ except ValueError:
     DURATION_TOLERANCE = 300.0
 
 
-def strip_words(text: str) -> str:
-    """Remove YouTube junk words/phrases from a name and clean up leftovers."""
+def strip_words(text):
+    """Remove YouTube junk words/phrases from a name and clean up leftovers.
+
+    A phrase ("official video", "lyric video") is junk wherever it stands. A
+    single word ("remastered", "deluxe", "vevo", "rhino") is junk only inside a
+    bracketed group ("Vol. 4 (2009 Remastered Version)" -> "Vol. 4"), at the end
+    of the name ("Song - Remastered" -> "Song") or glued to a channel name
+    ("KyussVEVO" -> "Kyuss"): never from inside a title. "Original Sin",
+    "Rhino Bucket" and "The Originals" are names, not junk.
+    """
     if not text:
         return text
+    text = str(text)
+    for word in sorted(STRIP_WORDS, key=len, reverse=True):
+        w = r"\b" + re.escape(word) + r"\b"
+        # a bracketed group that contains a junk word goes entirely
+        text = re.sub(r"\s*[\(\[][^\)\]]*" + w + r"[^\)\]]*[\)\]]", "", text, flags=re.IGNORECASE)
+        if " " in word:
+            text = re.sub(w, "", text, flags=re.IGNORECASE)
+        else:
+            text = re.sub(r"\s+" + w + r"\s*$", "", text, flags=re.IGNORECASE)  # a word alone is a name
+    text = re.sub(r"(?<=\w)vevo\b", "", text, flags=re.IGNORECASE)  # channel suffix: "KyussVEVO"
+    text = re.sub(r"[\(\[]\s*[\)\]]", "", text)
+    text = re.sub(r"\s*-\s*$", "", text)
+    text = re.sub(r"^\s*-\s*", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
     text = str(text)
     for word in sorted(STRIP_WORDS, key=len, reverse=True):
         # a bracketed group that contains a junk word goes entirely: "Vol. 4 (2009 Remastered Version)" -> "Vol. 4"
@@ -213,7 +237,7 @@ def _significant_words(text: str) -> set:
     Hyphenated and apostrophe'd words are added joined as well, so "Na-no"
     matches "NANO" and "D'Andrea" matches "DAndrea".
     """
-    text = strip_words(text or "").lower()
+    text = fold_for_matching(strip_words(text or ""))
     words = set(re.findall(r"[a-z0-9]+", text))
     words |= set(re.findall(r"[a-z0-9]+", re.sub(r"[-'\u2019]", "", text)))
     return words - _COMMON_WORDS
@@ -257,9 +281,10 @@ def _youtube_title_score(title: str, artist_name: str, track_name: str) -> float
     tr = normalize_for_matching(track_name)
     if not tr:
         return 0.0
-    score = 0.7 if (tr and tr in t) else 0.35 * difflib.SequenceMatcher(None, tr, t).ratio()
+    # whole words: the title "One" is not in "Someone Like You", the artist "Kiss" is not in "Kissing"
+    score = 0.7 if re.search(r"\b" + re.escape(tr) + r"\b", t) else 0.35 * difflib.SequenceMatcher(None, tr, t).ratio()
     if a:
-        score += 0.3 if a in t else 0.15 * difflib.SequenceMatcher(None, a, t).ratio()
+        score += 0.3 if re.search(r"\b" + re.escape(a) + r"\b", t) else 0.15 * difflib.SequenceMatcher(None, a, t).ratio()
     return score
 
 
@@ -611,6 +636,21 @@ def search_youtube_for_track(artist_name: str, track_name: str) -> Optional[str]
         return None
 
 
+_SPELLED = (("&", "and"), ("+", "and"), ("@", "at"), ("#", "number"), ("%", "percent"))
+
+
+def fold_for_matching(text: str) -> str:
+    """Spell symbols the way file names do (sanitizeFilename: "&" -> "and", "@" -> "at",
+    "#" -> "number", "%" -> "percent") and drop accents, so "Supa Scoopa & Mighty Scoop",
+    "Track #1" and "Mötley Crüe" match the files, Plex titles and videos spelled
+    "and", "Number1" and "Motley Crue"."""
+    text = str(text or "").lower()
+    for sym, word in _SPELLED:
+        text = text.replace(sym, word)
+    text = unicodedata.normalize("NFKD", text)
+    return "".join(c for c in text if not unicodedata.combining(c))
+
+
 def normalize_for_matching(text: str) -> str:
     """
     Normalize text for fuzzy matching by lowering case and removing
@@ -618,9 +658,7 @@ def normalize_for_matching(text: str) -> str:
     """
     if not text:
         return ""
-    # File names spell "&" as "and" (sanitizeFilename), so the matcher must too: "Supa Scoopa & Mighty Scoop"
-    # is the file "Supa Scoopa and Mighty Scoop.flac"; "A&E" or "A+E" is the folder "AandE".
-    normalized = text.lower().replace("&", "and").replace("+", "and")
+    normalized = fold_for_matching(text)
     normalized = re.sub(r"[^\w\s]", "", normalized)
     for char in '/\\-_.,:;()[]\'\"':
         normalized = normalized.replace(char, "")

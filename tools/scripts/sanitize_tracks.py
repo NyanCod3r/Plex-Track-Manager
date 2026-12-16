@@ -31,6 +31,7 @@ import argparse
 import logging
 import os
 import re
+import unicodedata
 import shutil
 import sys
 import time
@@ -248,9 +249,32 @@ def qualifier_explained(qualifier, rec):
 
 
 def strip_words(text):
-    """Remove every configured junk word/phrase from `text` and clean leftovers."""
+    """Remove YouTube junk words/phrases from a name and clean up leftovers.
+
+    A phrase ("official video", "lyric video") is junk wherever it stands. A
+    single word ("remastered", "deluxe", "vevo", "rhino") is junk only inside a
+    bracketed group ("Vol. 4 (2009 Remastered Version)" -> "Vol. 4"), at the end
+    of the name ("Song - Remastered" -> "Song") or glued to a channel name
+    ("KyussVEVO" -> "Kyuss"): never from inside a title. "Original Sin",
+    "Rhino Bucket" and "The Originals" are names, not junk.
+    """
     if not text:
         return text
+    text = str(text)
+    for word in sorted(STRIP_WORDS, key=len, reverse=True):
+        w = r"\b" + re.escape(word) + r"\b"
+        # a bracketed group that contains a junk word goes entirely
+        text = re.sub(r"\s*[\(\[][^\)\]]*" + w + r"[^\)\]]*[\)\]]", "", text, flags=re.IGNORECASE)
+        if " " in word:
+            text = re.sub(w, "", text, flags=re.IGNORECASE)
+        else:
+            text = re.sub(r"\s+" + w + r"\s*$", "", text, flags=re.IGNORECASE)  # a word alone is a name
+    text = re.sub(r"(?<=\w)vevo\b", "", text, flags=re.IGNORECASE)  # channel suffix: "KyussVEVO"
+    text = re.sub(r"[\(\[]\s*[\)\]]", "", text)
+    text = re.sub(r"\s*-\s*$", "", text)
+    text = re.sub(r"^\s*-\s*", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
     text = str(text)
     for word in sorted(STRIP_WORDS, key=len, reverse=True):
         # a bracketed group that contains a junk word goes entirely: "Vol. 4 (2009 Remastered Version)" -> "Vol. 4"
@@ -572,8 +596,19 @@ def _release_group_key(rec_release):
     return _folder_key(rg.get("title") or rec_release.get("title") or "")
 
 
+_SPELLED = (("&", "and"), ("+", "and"), ("@", "at"), ("#", "number"), ("%", "percent"))
+
+
 def _normalize_text(text):
-    return re.sub(r"[^a-z0-9]+", " ", str(text or "").lower().replace("&", "and").replace("+", "and")).strip()
+    """Lowercase words only. Symbols are spelled as sanitize_name spells them in file
+    names and accents are dropped, so a title matches its file, its Plex title and its
+    MusicBrainz spelling ("Supa Scoopa & Mighty Scoop" is "supa scoopa and mighty scoop")."""
+    text = str(text or "").lower()
+    for sym, word in _SPELLED:
+        text = text.replace(sym, word)
+    text = unicodedata.normalize("NFKD", text)
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    return re.sub(r"[^a-z0-9]+", " ", text).strip()
 
 
 # Words that mark a recording as a variant of the song, not the song itself.

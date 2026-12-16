@@ -12,6 +12,7 @@ Handles:
 import json
 import logging
 import re
+import unicodedata
 import os
 import time
 from datetime import datetime
@@ -142,7 +143,11 @@ def _normalize(text: str) -> str:
     """Lower-case words only: punctuation goes, typographic or not ("Surfin’ Bird" == "Surfin' Bird")."""
     if not text:
         return ""
-    t = re.sub(r"[^\w\s]+", "", str(text).lower().replace("_", "").replace("&", "and").replace("+", "and"))
+    t = str(text).lower().replace("_", "")
+    for sym, word in (("&", "and"), ("+", "and"), ("@", "at"), ("#", "number"), ("%", "percent")):
+        t = t.replace(sym, word)  # as file names spell them (sanitizeFilename)
+    t = unicodedata.normalize("NFKD", t)
+    t = re.sub(r"[^\w\s]+", "", "".join(c for c in t if not unicodedata.combining(c)))
     return " ".join(t.split())
 
 

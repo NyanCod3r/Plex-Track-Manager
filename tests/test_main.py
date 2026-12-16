@@ -2244,3 +2244,47 @@ class TestAmpersandIsAnd:
         from plex_utils import find_track_in_directory
         (tmp_path / "Kyuss - Supa Scoopa and Mighty Scoop.flac").write_bytes(b"")
         assert find_track_in_directory(str(tmp_path), "Supa Scoopa & Mighty Scoop") is not None
+
+
+class TestJunkWordsAreWholeWordsOnly:
+    """strip_words never takes a junk word out of a real name; app and sanitizer agree."""
+
+    CASES = {
+        "Original Sin": "Original Sin",
+        "The Originals": "The Originals",
+        "Rhinoceros": "Rhinoceros",
+        "Rhino Bucket": "Rhino Bucket",
+        "Deluxe": "Deluxe",
+        "Original of the Species": "Original of the Species",
+        "Unoriginal": "Unoriginal",
+        "Song - Remastered": "Song",
+        "Song (Remastered 2011)": "Song",
+        "Album (Deluxe Edition)": "Album",
+        "Album [Deluxe]": "Album",
+        "KyussVEVO": "Kyuss",
+        "Metallica - Orion Remastered": "Metallica - Orion",
+        "Video Killed The Radio Star (Official Music Video)": "Video Killed The Radio Star",
+    }
+
+    def test_cases(self):
+        import importlib.util
+        import plex_utils
+        spec = importlib.util.spec_from_file_location(
+            "san", os.path.join(os.path.dirname(__file__), "..", "tools", "scripts", "sanitize_tracks.py"))
+        san = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(san)
+        for text, expected in self.CASES.items():
+            assert plex_utils.strip_words(text) == expected, text
+            assert san.strip_words(text) == expected, text
+
+
+class TestMatchersSpellSymbolsLikeFileNames:
+    def test_symbols_and_accents(self):
+        from plex_utils import normalize_for_matching as n, sanitizeFilename as sf, _youtube_title_score
+        for title in ["Track #1", "100% Pure Love", "Live @ Home", "Supa Scoopa & Mighty Scoop", "Mötley Crüe"]:
+            assert n(title) == n(sf(title)), title
+        assert n("Mötley Crüe") == n("Motley Crue")
+        assert n("Beyoncé") == n("Beyonce")
+        # whole-word scoring: a short title no longer hides inside another word
+        assert _youtube_title_score("Adele - Someone Like You", "Metallica", "One") < 0.7
+        assert _youtube_title_score("Metallica - One (Official Video)", "Metallica", "One") >= 0.7
