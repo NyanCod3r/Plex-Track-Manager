@@ -64,7 +64,9 @@ Plex-Track-Manager syncs your Plex listening habits to ListenBrainz, generates *
 | `PLEX_MUSIC_PATH` | The folder `MUSIC_PATH` corresponds to *as Plex sees it*, used to find the libraries to scan after downloads. Needed when Plex and this container mount the music under different paths (e.g. `/Volume3/Music` on the Plex host vs `/music` here). | No | same as `MUSIC_PATH` |
 | `PLEX_SCAN_LIBRARIES` | Comma-separated Plex music library names to scan in full after downloads, as an alternative to `PLEX_MUSIC_PATH`. | No | |
 | `QUARANTINE_PATH` | Where downloads that fail validation (wrong video, live recording, wrong length) are moved. A quarantined track is not downloaded again until its file is removed from this folder. | No | `<MUSIC_PATH>/_quarantine` |
-| `DURATION_TOLERANCE` | Seconds a download may differ from the expected track length before it is quarantined. | No | `300` |
+| `DURATION_TOLERANCE` | Seconds a download may differ from the expected track length before it is quarantined. | No | a quarter of the track, at least 45 |
+| `LB_MIRROR` | `true`: a ListenBrainz playlist mirrors its Plex playlist, entries no longer in Plex are removed from it (an entry that looks like a Plex track without an id is kept). `false`: entries are only ever added, and whatever is on ListenBrainz but not in Plex is downloaded. | No | `true` |
+| `LB_EXCLUDE_PLAYLISTS` | Comma-separated playlist names that are never pushed to ListenBrainz and never downloaded for, e.g. `Mashup,Bootlegs`. Use it for playlists of bootlegs and mashups, which MusicBrainz does not know. | No | |
 | `ACOUSTID_KEY` | AcoustID application key (free, from [acoustid.org/new-application](https://acoustid.org/new-application)). With it, files are identified by their sound: a download whose fingerprint names another song is quarantined, and a file without a recording id gets one from its fingerprint. Without it, names only. | Recommended | |
 | `ACOUSTID_USER_KEY` | Your personal AcoustID key (shown on your acoustid.org account page). Only used by `tools/scripts/set_track_id.py --submit` to teach AcoustID a fingerprint you matched by hand. | No | |
 

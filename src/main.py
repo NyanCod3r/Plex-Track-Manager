@@ -36,6 +36,8 @@ from plex_utils import (
     local_mbid_set,
 )
 from listenbrainz_utils import (
+    _title_key,
+    excluded_playlist,
     sync_playlists_to_lb,
     get_lb_playlists,
     get_lb_playlist_tracks,
@@ -199,7 +201,11 @@ def main():
 
             if lb_token:
                 log_step(4, total_steps, "Plex playlists \u2192 ListenBrainz")
+                # Mirror (default): ListenBrainz entries that are no longer in the Plex playlist are removed,
+                # so an old wrong match is not downloaded "back" by step 5 every cycle. LB_MIRROR=false keeps them.
+                mirror = (os.environ.get("LB_MIRROR") or "true").lower() in ("true", "1", "yes")
                 sync_playlists_to_lb(plex, plex_json_path, lb_token, lb_username, mb_cache_file, unmatched_tracks_file,
+                                     remove_extra=mirror,
                                      music_path=music_path, plex_music_path=os.environ.get("PLEX_MUSIC_PATH", ""))
                 log_step(5, total_steps, "ListenBrainz playlists \u2192 Plex downloads")
                 plex_track_set = build_plex_track_set(plex)
@@ -245,7 +251,7 @@ def check_lb_missing_tracks(plex_track_set: set, plex_mbid_set: set, lb_token: s
 
     by_key = {}
     for pl in lb_playlists:
-        by_key.setdefault(re.sub(r"[^a-z0-9]", "", pl["title"].lower()), []).append(pl["title"])
+        by_key.setdefault(_title_key(pl["title"]), []).append(pl["title"])
     for key, titles in by_key.items():
         if len(titles) > 1:
             logging.warning(f"[LB] ListenBrainz has {len(titles)} playlists that are the same name once case and "
@@ -253,6 +259,9 @@ def check_lb_missing_tracks(plex_track_set: set, plex_mbid_set: set, lb_token: s
                             f"folder; delete the one that is not your Plex playlist on https://listenbrainz.org/user/{lb_username}/playlists/")
 
     for pl in lb_playlists:
+        if excluded_playlist(pl["title"]):
+            logging.info(f"[LB] '{pl['title']}': excluded by LB_EXCLUDE_PLAYLISTS, nothing downloaded")
+            continue
         time.sleep(0.5)
         try:
             # Step 1: fast fetch — MBID only, no metadata roundtrip

@@ -318,7 +318,7 @@ _COMMON_WORDS = {
 
 def _significant_words(text):
     """Lowercase word tokens after stripping junk, minus common filler words."""
-    words = set(re.findall(r"[a-z0-9]+", strip_words(text or "").lower()))
+    words = set(re.findall(r"[^\W_]+", strip_words(text or "").lower()))
     return words - _COMMON_WORDS
 
 
@@ -608,7 +608,7 @@ def _normalize_text(text):
         text = text.replace(sym, word)
     text = unicodedata.normalize("NFKD", text)
     text = "".join(c for c in text if not unicodedata.combining(c))
-    return re.sub(r"[^a-z0-9]+", " ", text).strip()
+    return re.sub(r"[\W_]+", " ", text).strip()  # letters of any script count
 
 
 # Words that mark a recording as a variant of the song, not the song itself.
@@ -978,7 +978,8 @@ def choose_album(options, current_album, artist, title):
 
 
 def _folder_key(name):
-    return re.sub(r"[^a-z0-9]", "", sanitize_name(name).lower())
+    text = unicodedata.normalize("NFKC", sanitize_name(name)).casefold()
+    return re.sub(r"[\W_]+", "", text) or text.strip()
 
 
 def _artist_key(name):

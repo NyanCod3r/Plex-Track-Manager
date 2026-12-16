@@ -1143,8 +1143,19 @@ def _load_plex_playlists(plex, music_path: str = "", plex_music_path: str = "", 
 _LB_SYNC_EXCLUDED = {"Discover Weekly", "Release Radar"}
 
 
+def excluded_playlist(title: str) -> bool:
+    """True for a playlist named in LB_EXCLUDE_PLAYLISTS (comma-separated, case and
+    punctuation ignored): it is never pushed to ListenBrainz and nothing is downloaded
+    for it. For bootlegs and mashups, which MusicBrainz does not know: a name lookup
+    for them can only find another recording."""
+    names = {_title_key(n) for n in (os.environ.get("LB_EXCLUDE_PLAYLISTS") or "").split(",") if n.strip()}
+    return _title_key(title) in names
+
+
 def _title_key(title: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", str(title or "").lower())
+    """Playlist title identity: case and punctuation ignored, letters of any script kept."""
+    text = unicodedata.normalize("NFKC", str(title or "")).casefold()
+    return re.sub(r"[\W_]+", "", text) or text.strip()
 
 
 def _match_playlists(plex_titles, lb_playlists) -> Dict[str, str]:
@@ -1205,7 +1216,8 @@ def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: 
                       "through Plex, so no id is certain. Adding goes ahead.")
         remove_extra = False
     merged = _merge_playlists(json_playlists, plex_playlists)
-    merged = [pl for pl in merged if pl["title"] not in _LB_SYNC_EXCLUDED and (not only or pl["title"] in only)]
+    merged = [pl for pl in merged if pl["title"] not in _LB_SYNC_EXCLUDED and not excluded_playlist(pl["title"])
+              and (not only or pl["title"] in only)]
     tag = "[LB][DRY-RUN]" if dry_run else "[LB]"
 
     if not merged:

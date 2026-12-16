@@ -98,16 +98,19 @@ class TestProcessOneStarDeletions(unittest.TestCase):
 
 class TestEnsureLocalFiles(unittest.TestCase):
 
-    @patch("plex_utils.track_exists_in_directory", return_value=True)
+    @patch("plex_utils.download_track")
+    @patch("plex_utils._find_under_artist", return_value="/tmp/music/Discover Weekly/Artist A/Other Album/Artist A - Track A.flac")
     @patch("plex_utils.createFolder")
-    def test_skips_existing_track(self, mock_folder, mock_exists):
+    def test_skips_existing_track(self, mock_folder, mock_exists, mock_dl):
+        """A track found under the artist, in any album folder, is not downloaded and no folder is created for it."""
         from plex_utils import ensure_local_files
 
         tracks = [{"title": "Track A", "artist": "Artist A", "album": "Album A"}]
         ensure_local_files(tracks, "Discover Weekly", "/tmp/music")
 
-        mock_folder.assert_called_once()
         mock_exists.assert_called_once()
+        mock_folder.assert_not_called()
+        mock_dl.assert_not_called()
 
     @patch("plex_utils.download_track")
     @patch("plex_utils.find_and_rename_track_by_tag", return_value=False)
@@ -140,7 +143,7 @@ class TestEnsureLocalFilesByMbid(unittest.TestCase):
         mock_dl.assert_not_called()
 
     @patch("plex_utils.ensure_mbid_tag")
-    @patch("plex_utils.find_track_in_directory", return_value="/tmp/music/PL/Artist/Album/Artist - Track.flac")
+    @patch("plex_utils._find_under_artist", return_value="/tmp/music/PL/Artist/Album/Artist - Track.flac")
     @patch("plex_utils.track_exists_in_directory", return_value=True)
     @patch("plex_utils.find_by_mbid", return_value=None)
     @patch("plex_utils.createFolder")
@@ -2288,3 +2291,72 @@ class TestMatchersSpellSymbolsLikeFileNames:
         # whole-word scoring: a short title no longer hides inside another word
         assert _youtube_title_score("Adele - Someone Like You", "Metallica", "One") < 0.7
         assert _youtube_title_score("Metallica - One (Official Video)", "Metallica", "One") >= 0.7
+
+
+class TestReviewFixes:
+    """Fixes from the December logic review."""
+
+    def test_non_latin_names_are_not_all_the_same(self, tmp_path):
+        import importlib.util
+        from plex_utils import resolve_folder, folder_key
+        from listenbrainz_utils import _match_playlists
+        import acoustid_client
+        for name in ("Кино", "!!!", "日本語"):
+            (tmp_path / name).mkdir()
+        assert resolve_folder(str(tmp_path), "ДДТ") == str(tmp_path / "ДДТ")
+        assert resolve_folder(str(tmp_path), "кино") == str(tmp_path / "Кино")
+        assert folder_key("H4cK1nG") == folder_key("H4ck1nG") and folder_key("Pool.Side") == folder_key("Poolside")
+        assert _match_playlists(["Русский рок"], [{"title": "日本語", "mbid": "x"}]) == {}
+        assert acoustid_client._key("蒸気の波") != acoustid_client._key("行います")
+
+        def load(name):
+            spec = importlib.util.spec_from_file_location(
+                name, os.path.join(os.path.dirname(__file__), "..", "tools", "scripts", name + ".py"))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+        dedupe, merge, san = load("dedupe_music"), load("merge_duplicate_folders"), load("sanitize_tracks")
+        root = str(tmp_path)
+        assert dedupe.norm_key(root + "/A/VITO - 蒸気の波.flac", root) != dedupe.norm_key(root + "/A/VITO - 行います.flac", root)
+        assert dedupe.norm_key(root + "/A/X - Song.flac", root) == dedupe.norm_key(root + "/A/x - song (1).flac", root)
+        assert dedupe.norm_key(root + "/A/X - Song.flac", root) != dedupe.norm_key(root + "/A/X - Song.mp3", root)
+        assert merge.norm("Кино") != merge.norm("Алиса") and merge.norm("AC_DC") == merge.norm("ACDC")
+        assert san._normalize_text("蒸気の波") != san._normalize_text("行います")
+        assert san._folder_key("Кино") != san._folder_key("Алиса")
+
+    def test_track_in_another_album_folder_of_the_artist_is_found(self, tmp_path):
+        from plex_utils import _find_under_artist
+        artist = tmp_path / "Kyuss"
+        (artist / "Welcome To Sky Valley").mkdir(parents=True)
+        f = artist / "Welcome To Sky Valley" / "Kyuss - Supa Scoopa and Mighty Scoop.flac"
+        f.write_bytes(b"")
+        assert _find_under_artist(str(artist), str(artist / "Sky Valley"), "Supa Scoopa & Mighty Scoop") == str(f)
+        assert _find_under_artist(str(artist), str(artist / "Sky Valley"), "Gardenia") is None
+
+    def test_duration_tolerance_follows_the_track_length(self):
+        from plex_utils import duration_tolerance
+        assert duration_tolerance(240) == 60      # 4 min: 3:00 to 5:00
+        assert duration_tolerance(60) == 45       # never tighter than 45s
+        assert duration_tolerance(1200) == 300    # a 20-minute piece
+
+    def test_youtube_titles_with_punctuation_between_words(self):
+        from plex_utils import _youtube_title_score as score
+        assert score("Kyuss-Green Machine", "Kyuss", "Green Machine") >= 0.7
+        assert score("Green Machine/Kyuss", "Kyuss", "Green Machine") >= 0.7
+        assert score("AC/DC - T.N.T.", "AC/DC", "T.N.T.") >= 0.7
+        assert score("Adele - Someone Like You", "Metallica", "One") < 0.7
+
+    def test_failed_download_leaves_no_empty_folders(self, tmp_path):
+        import plex_utils
+        with patch("plex_utils.download_track", return_value=False), patch("plex_utils.load_mbid_index"), \
+                patch("plex_utils.load_known_artists"):
+            plex_utils.ensure_local_files([{"title": "Track", "artist": "Artist", "album": "Album"}], "PL", str(tmp_path))
+        assert not (tmp_path / "PL" / "Artist").exists()
+
+    def test_excluded_playlists(self):
+        from listenbrainz_utils import excluded_playlist
+        with patch.dict(os.environ, {"LB_EXCLUDE_PLAYLISTS": "Mashup, Boot.Legs"}):
+            assert excluded_playlist("Mashup") and excluded_playlist("mashup") and excluded_playlist("Bootlegs")
+            assert not excluded_playlist("Metal")
+        with patch.dict(os.environ, {"LB_EXCLUDE_PLAYLISTS": ""}):
+            assert not excluded_playlist("Mashup")

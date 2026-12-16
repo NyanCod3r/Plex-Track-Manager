@@ -82,9 +82,18 @@ YOUTUBE_MIN_SCORE = 0.7
 # a download is considered the wrong video. Configurable via DURATION_TOLERANCE
 # (default 300s, to allow radio-edit vs album-version length differences).
 try:
-    DURATION_TOLERANCE = float(os.environ.get("DURATION_TOLERANCE", "300"))
+    DURATION_TOLERANCE = float(os.environ.get("DURATION_TOLERANCE", "") or 0) or None
 except ValueError:
-    DURATION_TOLERANCE = 300.0
+    DURATION_TOLERANCE = None
+
+
+def duration_tolerance(expected: float) -> float:
+    """Seconds a download may differ from the expected length. DURATION_TOLERANCE when
+    set; else a quarter of the track, at least 45s: a 4-minute song accepts 3:00-5:00
+    (single edit vs album version) but not the 8-minute concert or extended mix."""
+    if DURATION_TOLERANCE:
+        return DURATION_TOLERANCE
+    return max(45.0, 0.25 * float(expected or 0))
 
 
 def strip_words(text):
@@ -238,8 +247,8 @@ def _significant_words(text: str) -> set:
     matches "NANO" and "D'Andrea" matches "DAndrea".
     """
     text = fold_for_matching(strip_words(text or ""))
-    words = set(re.findall(r"[a-z0-9]+", text))
-    words |= set(re.findall(r"[a-z0-9]+", re.sub(r"[-'\u2019]", "", text)))
+    words = set(re.findall(r"[^\W_]+", text))
+    words |= set(re.findall(r"[^\W_]+", re.sub(r"[-'\u2019]", "", text)))
     return words - _COMMON_WORDS
 
 
@@ -281,10 +290,18 @@ def _youtube_title_score(title: str, artist_name: str, track_name: str) -> float
     tr = normalize_for_matching(track_name)
     if not tr:
         return 0.0
-    # whole words: the title "One" is not in "Someone Like You", the artist "Kiss" is not in "Kissing"
-    score = 0.7 if re.search(r"\b" + re.escape(tr) + r"\b", t) else 0.35 * difflib.SequenceMatcher(None, tr, t).ratio()
+
+    def spaced(text):  # punctuation as a word break: "Kyuss-Green Machine", "Green Machine/Kyuss"
+        return " ".join(re.sub(r"[^\w\s]|_", " ", fold_for_matching(text)).split())
+
+    def has(needle, needle_raw):
+        # whole words: the title "One" is not in "Someone Like You", the artist "Kiss" is not in "Kissing"
+        return bool(re.search(r"\b" + re.escape(needle) + r"\b", t)
+                    or re.search(r"\b" + re.escape(spaced(needle_raw)) + r"\b", spaced(title)))
+
+    score = 0.7 if has(tr, track_name) else 0.35 * difflib.SequenceMatcher(None, tr, t).ratio()
     if a:
-        score += 0.3 if re.search(r"\b" + re.escape(a) + r"\b", t) else 0.15 * difflib.SequenceMatcher(None, a, t).ratio()
+        score += 0.3 if has(a, artist_name) else 0.15 * difflib.SequenceMatcher(None, a, t).ratio()
     return score
 
 
@@ -313,7 +330,7 @@ def _download_is_valid(filepath: str, artist_name: str, track_name: str, expecte
     """
     if expected_duration:
         actual = _audio_duration(filepath)
-        if actual is not None and abs(actual - expected_duration) > DURATION_TOLERANCE:
+        if actual is not None and abs(actual - expected_duration) > duration_tolerance(expected_duration):
             return False, f"duration mismatch (expected ~{expected_duration:.0f}s, got ~{actual:.0f}s)"
     emb_artist, emb_title = _read_embedded_artist_title(filepath)
     if _metadata_mismatch(emb_artist, emb_title, artist_name, track_name):
@@ -420,8 +437,10 @@ def _quarantine_file(filepath: str, quarantine_dir: str, reason: str) -> str:
 
 def folder_key(name: str) -> str:
     """Identity of a folder name: lowercase, letters and digits only, so
-    'H4cK1nG' is 'H4ck1nG' and 'Pool.Side' is 'Poolside'."""
-    return re.sub(r"[^a-z0-9]", "", str(name or "").lower())
+    'H4cK1nG' is 'H4ck1nG' and 'Pool.Side' is 'Poolside'. Letters of any script
+    count ('Кино' is not 'Алиса'); a name made only of symbols ('!!!') is its own key."""
+    text = unicodedata.normalize("NFKC", str(name or "")).casefold()
+    return re.sub(r"[\W_]+", "", text) or text.strip()
 
 
 def resolve_folder(parent: str, name: str) -> str:
@@ -466,6 +485,24 @@ def _is_quarantined(quarantine_dir: str, safe_artist: str, safe_track: str) -> b
         if stem == prefix or stem.startswith(prefix + " ("):
             return True
     return False
+
+
+def _find_under_artist(artist_folder: str, album_folder: str, track_title: str) -> Optional[str]:
+    """The file for this title in the expected album folder, else in any other album
+    folder of the same artist (same playlist), else None."""
+    if os.path.isdir(album_folder):
+        found = find_track_in_directory(album_folder, track_title)
+        if found:
+            return found
+    if not os.path.isdir(artist_folder):
+        return None
+    for entry in sorted(os.listdir(artist_folder)):
+        folder = os.path.join(artist_folder, entry)
+        if os.path.isdir(folder) and folder != album_folder:
+            found = find_track_in_directory(folder, track_title)
+            if found:
+                return found
+    return find_track_in_directory(artist_folder, track_title)
 
 
 def ensure_local_files(tracks: list, playlist_name: str, music_path: str):
@@ -514,6 +551,7 @@ def ensure_local_files(tracks: list, playlist_name: str, music_path: str):
 
         if _is_quarantined(quarantine_dir, safe_artist, safe_track):
             logging.debug(f"[{playlist_name}] Skipping previously-quarantined: '{safe_artist} - {safe_track}'")
+            download_stats["quarantine_skipped"].append({"playlist": playlist_name, "artist": artist_name, "track": track_name})
             continue
 
         # 1. By MusicBrainz id: exact, and finds the file wherever it lives under MUSIC_PATH.
@@ -524,18 +562,14 @@ def ensure_local_files(tracks: list, playlist_name: str, music_path: str):
                           f"'{os.path.relpath(existing, music_path)}'")
             continue
 
-        # 2. By name in the expected album folder; backfill the id so step 1 finds it next time.
-        createFolder(album_folder)
-        if track_exists_in_directory(album_folder, safe_track):
-            logging.debug(f"\U00002705 [{playlist_name}] Already exists: '{safe_artist} - {safe_track}'")
+        # 2. By name anywhere under this artist in the playlist: the expected album folder first,
+        #    then the artist's other albums (the source may name the album differently from the
+        #    folder the file is in). Backfill the id so step 1 finds it next time.
+        found = _find_under_artist(artist_folder, album_folder, safe_track)
+        if found:
+            logging.debug(f"\U00002705 [{playlist_name}] Already exists: '{os.path.relpath(found, music_path)}'")
             if mb_ids:
-                ensure_mbid_tag(find_track_in_directory(album_folder, safe_track), mb_ids, track_name)
-            continue
-
-        if find_and_rename_track_by_tag(album_folder, artist_name, track_name, expected_filepath):
-            logging.debug(f"\U0001F504 [{playlist_name}] Found by metadata, renamed: '{safe_artist} - {safe_track}'")
-            if mb_ids:
-                ensure_mbid_tag(expected_filepath, mb_ids, track_name)
+                ensure_mbid_tag(found, mb_ids, track_name)
             continue
 
         if expected_filepath in queued_paths:
@@ -550,7 +584,13 @@ def ensure_local_files(tracks: list, playlist_name: str, music_path: str):
         logging.info(f"\U0001F4E5 [{playlist_name}] Downloading {len(download_queue)} missing tracks...")
         download_delay = float(os.environ.get("DOWNLOAD_DELAY", "") or "0.1")
         for idx, (output_folder, track_name, artist_name, album_name, expected_filepath, duration, mb_ids) in enumerate(download_queue, 1):
-            download_track(output_folder, track_name, artist_name, expected_filepath, playlist_name, album_name, duration, quarantine_dir, mb_ids)
+            createFolder(output_folder)
+            if not download_track(output_folder, track_name, artist_name, expected_filepath, playlist_name, album_name, duration, quarantine_dir, mb_ids):
+                for folder in (output_folder, os.path.dirname(output_folder)):  # leave no empty Artist/Album behind
+                    try:
+                        os.rmdir(folder)
+                    except OSError:
+                        break
             if idx < len(download_queue):
                 time.sleep(download_delay)
         logging.debug(f"\U00002705 [{playlist_name}] Download batch complete ({len(download_queue)} tracks processed)")
@@ -624,16 +664,14 @@ def search_youtube_for_track(artist_name: str, track_name: str) -> Optional[str]
 
     except subprocess.TimeoutExpired:
         logging.error(f"\U0000274C [YOUTUBE] Search timeout for '{search_query}'")
-        youtube_url_cache[search_query] = None
-        return None
+        return None  # not cached: a timeout says nothing about the track
     except TypeError as e:
         logging.error(f"\U0000274C [YOUTUBE] Type error for '{search_query}': {e}")
         youtube_url_cache[search_query] = None
         return None
     except Exception as e:
         logging.error(f"\U0000274C [YOUTUBE] Search error for '{search_query}': {e}")
-        youtube_url_cache[search_query] = None
-        return None
+        return None  # not cached: tried again next cycle
 
 
 _SPELLED = (("&", "and"), ("+", "and"), ("@", "at"), ("#", "number"), ("%", "percent"))
@@ -1336,6 +1374,7 @@ download_stats = {
     "downloaded_tracks": [],
     "deleted_tracks": [],
     "failed_tracks": [],
+    "quarantine_skipped": [],
 }
 
 
@@ -1350,6 +1389,7 @@ def reset_stats():
         "downloaded_tracks": [],
         "deleted_tracks": [],
         "failed_tracks": [],
+        "quarantine_skipped": [],
     }
 
 
@@ -1410,6 +1450,13 @@ def print_sync_recap(elapsed: float = None):
             for e in entries:
                 why = f"  ({e['reason']})" if e.get("reason") else ""
                 lines.append(f"     - {e['artist']} - {e['track']}{why}")
+
+    if download_stats["quarantine_skipped"]:
+        lines.append("")
+        lines.append(f"  \U0001F6AB Not retried, a wrong download of it sits in quarantine ({len(download_stats['quarantine_skipped'])}); "
+                     "delete that file from the quarantine folder to try again:")
+        for e in download_stats["quarantine_skipped"]:
+            lines.append(f"     - [{e['playlist']}] {e['artist']} - {e['track']}")
 
     if download_stats["deleted_tracks"]:
         lines.append("")

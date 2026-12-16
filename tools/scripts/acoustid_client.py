@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import re
+import unicodedata
 import shutil
 import subprocess
 import time
@@ -125,7 +126,8 @@ def submit(duration, fp, mbid, user_key):
 
 
 def _key(text):
-    return re.sub(r"[^a-z0-9]+", "", str(text or "").lower())
+    text = unicodedata.normalize("NFKC", str(text or "")).casefold()
+    return re.sub(r"[\W_]+", "", text) or text.strip()
 
 
 def choose_recording(results, hint_artist="", hint_title="", min_score=MIN_SCORE):

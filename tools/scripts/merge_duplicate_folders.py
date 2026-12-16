@@ -13,6 +13,7 @@ Usage:
 import argparse
 import os
 import re
+import unicodedata
 import shutil
 
 
@@ -20,7 +21,8 @@ def norm(name):
     """Normalized identity: lowercase, non-alphanumeric removed, trailing
     OS-style copy suffix like '(1)' or ' (2)' stripped."""
     name = re.sub(r"\s*\(\d{1,2}\)$", "", name)
-    return re.sub(r"[^a-z0-9]", "", name.lower())
+    text = unicodedata.normalize("NFKC", name).casefold()
+    return re.sub(r"[\W_]+", "", text) or text.strip()  # letters of any script count
 
 
 def score(name):

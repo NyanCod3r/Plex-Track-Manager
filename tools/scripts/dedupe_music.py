@@ -18,6 +18,7 @@ Usage:
 import argparse
 import os
 import re
+import unicodedata
 
 AUDIO_EXTS = (".flac", ".mp3")
 
@@ -36,7 +37,9 @@ def norm_key(path, root):
     folder, name = os.path.split(os.path.relpath(path, root))
     stem, ext = os.path.splitext(name)
     stem = COPY_SUFFIX.sub("", stem)
-    return folder, re.sub(r"[^a-z0-9]", "", (stem + ext).lower())
+    text = unicodedata.normalize("NFKC", stem).casefold()
+    # letters of any script count: two Japanese or Cyrillic titles are two tracks
+    return folder, (re.sub(r"[\W_]+", "", text) or text.strip()) + ext.lower()
 
 
 def keep_score(path):

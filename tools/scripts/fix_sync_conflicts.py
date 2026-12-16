@@ -35,6 +35,7 @@ import difflib
 import filecmp
 import os
 import re
+import unicodedata
 from collections import defaultdict
 from pathlib import Path
 
@@ -75,7 +76,8 @@ def unique_to_check_target(parent: Path, name: str, ext: str) -> Path:
 
 
 def normalize(name: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", name.lower())
+    text = unicodedata.normalize("NFKC", name).casefold()
+    return re.sub(r"[\W_]+", "", text) or text.strip()
 
 
 def names_match(a: str, b: str) -> bool:
