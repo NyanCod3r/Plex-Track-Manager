@@ -5,10 +5,10 @@ dedupe_music.py - Remove duplicate tracks (same artist+title, different naming).
 The app and the sanitize script previously used different naming conventions
 (case, "/" vs "_", title-case), so the same track got downloaded twice.
 
-Groups files by a normalized full path (lowercase, non-alphanumeric stripped,
-a trailing copy suffix such as " (1)" removed) and keeps one copy of each
-group, preferring the file without the suffix. Names only: the audio is not
-compared.
+Groups files that sit in the same folder by a normalized name (lowercase,
+non-alphanumeric stripped, a trailing copy suffix such as " (1)" removed) and
+keeps one copy of each group, preferring the file without the suffix. Files in
+different folders are never compared. Names only: the audio is not compared.
 
 Usage:
     python3 dedupe_music.py             # dry-run (preview only)
@@ -26,13 +26,17 @@ COPY_SUFFIX = re.compile(r"\s*\(\d{1,2}\)$")
 
 
 def norm_key(path, root):
-    """Normalized identity: path relative to root, lowercase, non-alphanumeric
-    removed, with a copy suffix like "Artist - Title (1).flac" stripped so the
-    copy groups with the original."""
-    rel = os.path.relpath(path, root)
-    stem, ext = os.path.splitext(rel)
+    """Normalized identity: the exact folder the file is in, plus its name in
+    lowercase with non-alphanumerics removed and a copy suffix like
+    "Artist - Title (1).flac" stripped, so the copy groups with the original.
+    Files in different folders are never duplicates of each other here: two
+    folders that are the same name once case is ignored ("Pool.Side" and
+    "Poolside") hold two playlists' worth of files, and merge_duplicate_folders.py
+    is the tool that joins folders."""
+    folder, name = os.path.split(os.path.relpath(path, root))
+    stem, ext = os.path.splitext(name)
     stem = COPY_SUFFIX.sub("", stem)
-    return re.sub(r"[^a-z0-9]", "", (stem + ext).lower())
+    return folder, re.sub(r"[^a-z0-9]", "", (stem + ext).lower())
 
 
 def keep_score(path):

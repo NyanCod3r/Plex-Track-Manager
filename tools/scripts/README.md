@@ -98,7 +98,7 @@ python3 fix_sync_conflicts.py --dedupe-identical --size-tolerance-mb 0 --apply  
 
 ### merge_duplicate_folders.py
 
-Merges sibling folders that are the same name once case and punctuation are ignored (`AC_DC`, `ACDC`, `Ac/Dc`). The name without `_` or `/` wins. Files already present in the kept folder are deleted from the duplicate. Only folders under the same parent are compared, so the same artist under two playlists is never merged.
+Merges sibling folders that are the same name once case and punctuation are ignored (`AC_DC`, `ACDC`, `Ac/Dc`). The name without `_` or `/` wins; `--keep H4ck1nG,Pool.Side` forces these names to be the kept side, which matters at the music root where a Plex library points at one of the two spellings. Files already present in the kept folder are deleted from the duplicate. Only folders under the same parent are compared, so the same artist under two playlists is never merged.
 
 ```bash
 python3 merge_duplicate_folders.py --root "$MUSIC_PATH/Punk.Pool.Party"
@@ -108,7 +108,7 @@ python3 merge_duplicate_folders.py          # pick a playlist folder from a menu
 
 ### dedupe_music.py
 
-Finds tracks whose full relative path is the same once case, punctuation and a copy suffix such as ` (1)` are ignored, and keeps one copy. Prefers the file without `_`, without the copy suffix, and with the shorter name. A `.flac` and an `.mp3` of the same song are not treated as duplicates. Names only: the audio is not compared, so a `Title (1).flac` that is really a different recording goes too.
+Finds tracks in the same folder whose name is the same once case, punctuation and a copy suffix such as ` (1)` are ignored, and keeps one copy. Files in different folders are never compared, so two playlist folders that differ only in case (`Pool.Side` and `Poolside`) are left for `merge_duplicate_folders.py`. Prefers the file without `_`, without the copy suffix, and with the shorter name. A `.flac` and an `.mp3` of the same song are not treated as duplicates. Names only: the audio is not compared, so a `Title (1).flac` that is really a different recording goes too.
 
 ```bash
 python3 dedupe_music.py

@@ -84,7 +84,11 @@ def main():
     parser.add_argument("--root", default=None,
                         help="Folder to merge duplicates in. If omitted, you pick a subfolder of $MUSIC_PATH.")
     parser.add_argument("--apply", action="store_true", help="Actually merge (default dry-run).")
+    parser.add_argument("--keep", default="", metavar="NAME[,NAME]",
+                        help="Folder names that must be the kept side of a merge, e.g. the names your Plex "
+                             "libraries point at: --keep H4ck1nG,Pool.Side")
     args = parser.parse_args()
+    keep_names = {n.strip() for n in args.keep.split(",") if n.strip()}
 
     root = args.root
     if root is None:
@@ -118,7 +122,7 @@ def main():
             dirs = [d for d in dirs if os.path.isdir(d)]
             if len(dirs) < 2:
                 continue
-            dirs.sort(key=lambda d: score(os.path.basename(d)))
+            dirs.sort(key=lambda d: (os.path.basename(d) not in keep_names, score(os.path.basename(d))))
             keep = dirs[0]
             for d in dirs[1:]:
                 print(f"\nMERGE {os.path.relpath(d, root)} -> {os.path.relpath(keep, root)}")

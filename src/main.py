@@ -7,6 +7,7 @@ history, then downloads tracks via yt-dlp.
 """
 
 import os
+import re
 import logging
 import time
 
@@ -241,6 +242,15 @@ def check_lb_missing_tracks(plex_track_set: set, plex_mbid_set: set, lb_token: s
     except Exception as exc:
         logging.error(f"\U0000274C [LB] Could not fetch LB playlists: {exc}")
         return
+
+    by_key = {}
+    for pl in lb_playlists:
+        by_key.setdefault(re.sub(r"[^a-z0-9]", "", pl["title"].lower()), []).append(pl["title"])
+    for key, titles in by_key.items():
+        if len(titles) > 1:
+            logging.warning(f"[LB] ListenBrainz has {len(titles)} playlists that are the same name once case and "
+                            f"punctuation are ignored: {', '.join(repr(t) for t in titles)}. Their downloads share one "
+                            f"folder; delete the one that is not your Plex playlist on https://listenbrainz.org/user/{lb_username}/playlists/")
 
     for pl in lb_playlists:
         time.sleep(0.5)

@@ -1138,6 +1138,33 @@ def _load_plex_playlists(plex, music_path: str = "", plex_music_path: str = "", 
 _LB_SYNC_EXCLUDED = {"Discover Weekly", "Release Radar"}
 
 
+def _title_key(title: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(title or "").lower())
+
+
+def _match_playlists(plex_titles, lb_playlists) -> Dict[str, str]:
+    """Map each Plex playlist title to the ListenBrainz playlist it is: the one
+    with the same title, else the one whose title is the same once case and
+    punctuation are ignored ('Pool.Side' on Plex, 'Poolside' on ListenBrainz).
+    A playlist renamed in Plex therefore keeps its ListenBrainz playlist instead
+    of getting a second one, which is what used to create a second music folder."""
+    exact = {pl["title"]: pl["mbid"] for pl in lb_playlists}
+    by_key = {}
+    for pl in lb_playlists:
+        by_key.setdefault(_title_key(pl["title"]), pl)
+    matched = {}
+    for title in plex_titles:
+        if title in exact:
+            matched[title] = exact[title]
+            continue
+        other = by_key.get(_title_key(title))
+        if other:
+            matched[title] = other["mbid"]
+            logging.warning(f"[LB] Plex playlist '{title}' is '{other['title']}' on ListenBrainz; using it. "
+                            f"Rename one of them so the spellings match: https://listenbrainz.org/playlist/{other['mbid']}")
+    return matched
+
+
 def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: str, mb_cache_file: str = "",
                          unmatched_file: str = "", remove_extra: bool = False, dry_run: bool = False,
                          music_path: str = "", plex_music_path: str = "", only: Optional[Set[str]] = None,
@@ -1182,7 +1209,7 @@ def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: 
 
     try:
         existing_list = get_lb_playlists(lb_username, lb_token)
-        existing = {pl["title"]: pl["mbid"] for pl in existing_list}
+        existing = _match_playlists([pl["title"] for pl in merged], existing_list)
         titles = [pl["title"] for pl in existing_list]
         for title in sorted({t for t in titles if titles.count(t) > 1}):
             urls = ", ".join(f"https://listenbrainz.org/playlist/{pl['mbid']}" for pl in existing_list if pl["title"] == title)

@@ -2192,3 +2192,36 @@ class TestDuplicatesAndFailureReasons:
         assert _ytdlp_error(P()) == "Video unavailable. This video is private"
         P.returncode = 0
         assert _ytdlp_error(P()) == ""
+
+
+class TestRenamedPlaylistsKeepOneFolder:
+    """A playlist renamed in Plex by case or punctuation keeps its folder and its ListenBrainz playlist."""
+
+    def test_resolve_folder_reuses_the_case_variant(self, tmp_path):
+        from plex_utils import resolve_folder
+        (tmp_path / "H4cK1nG").mkdir()
+        assert resolve_folder(str(tmp_path), "H4ck1nG") == str(tmp_path / "H4cK1nG")
+        assert resolve_folder(str(tmp_path), "Poolside") == str(tmp_path / "Poolside")  # nothing similar: exact path
+        (tmp_path / "Pool.Side").mkdir()
+        assert resolve_folder(str(tmp_path), "Poolside") == str(tmp_path / "Pool.Side")
+        (tmp_path / "Poolside").mkdir()
+        assert resolve_folder(str(tmp_path), "Poolside") == str(tmp_path / "Poolside")  # exact wins once it exists
+
+    def test_plex_playlist_matches_the_lb_playlist_spelled_differently(self):
+        from listenbrainz_utils import _match_playlists
+        lb = [{"title": "H4cK1nG", "mbid": "a"}, {"title": "Pool.Side", "mbid": "b"}, {"title": "Metal", "mbid": "c"}]
+        got = _match_playlists(["H4ck1nG", "Poolside", "Metal", "Neon.Sunset"], lb)
+        assert got == {"H4ck1nG": "a", "Poolside": "b", "Metal": "c"}  # Neon.Sunset is new: created, not matched
+
+    def test_dedupe_never_crosses_folders(self, tmp_path):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "dedupe", os.path.join(os.path.dirname(__file__), "..", "tools", "scripts", "dedupe_music.py"))
+        dedupe = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(dedupe)
+        root = str(tmp_path)
+        a = os.path.join(root, "Neon.Sunset", "X", "Y", "X - Song.flac")
+        b = os.path.join(root, "NeonSunset", "X", "Y", "X - Song.flac")
+        assert dedupe.norm_key(a, root) != dedupe.norm_key(b, root)
+        c = os.path.join(root, "Neon.Sunset", "X", "Y", "X - Song (1).flac")
+        assert dedupe.norm_key(a, root) == dedupe.norm_key(c, root)
