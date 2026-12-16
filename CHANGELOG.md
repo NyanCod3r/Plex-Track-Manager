@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.13.4](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.13.3...v0.13.4) (2026-12-16)
+
+
+### Bug Fixes
+
+* the image that is actually built installs fpcalc (chromaprint) ([0c5dfe7](https://github.com/NyanCod3r/Plex-Track-Manager/commit/0c5dfe7ee3392967f10f7972bcbdbdf56bd28d22))
+
 ## [0.13.3](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.13.2...v0.13.3) (2026-12-16)
 
 
