@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.14.0](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.13.4...v0.14.0) (2026-12-19)
+
+
+### Features
+
+* dedupe_lb_playlists.py removes repeated songs from ListenBrainz playlists, and placeholder entries with --placeholders ([139d3c1](https://github.com/NyanCod3r/Plex-Track-Manager/commit/139d3c125fa60b679d42da03a61d9045895d03df))
+* every rename is listed in .ptm_changes.jsonl in the music folder, and the file keeps its previous identity in a ptm_previous tag ([139d3c1](https://github.com/NyanCod3r/Plex-Track-Manager/commit/139d3c125fa60b679d42da03a61d9045895d03df))
+
+
+### Bug Fixes
+
+* a ListenBrainz add or delete is never re-sent once it may have arrived, so a retried delete cannot remove the next song ([139d3c1](https://github.com/NyanCod3r/Plex-Track-Manager/commit/139d3c125fa60b679d42da03a61d9045895d03df))
+* a sound match only confirms a file's name, it never renames the file to another song ([139d3c1](https://github.com/NyanCod3r/Plex-Track-Manager/commit/139d3c125fa60b679d42da03a61d9045895d03df))
+* MusicBrainz placeholders such as Various Artists and [unknown] are never taken for songs, pushed to ListenBrainz or downloaded ([139d3c1](https://github.com/NyanCod3r/Plex-Track-Manager/commit/139d3c125fa60b679d42da03a61d9045895d03df))
+* the playlist sync and export_plex_playlists.py use each track's own artist, not the album's; the sync pushes each recording once and never pushes an id that several songs share ([139d3c1](https://github.com/NyanCod3r/Plex-Track-Manager/commit/139d3c125fa60b679d42da03a61d9045895d03df))
+
 ## [0.13.4](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.13.3...v0.13.4) (2026-12-16)
 
 
