@@ -228,26 +228,39 @@ def main(argv=None):
         album = first("album") or album_folder
         copy = None
 
-        # The sound first: a fingerprint match says what the audio is, whatever the file is called.
         fp = san.fingerprint_metadata(path, "", title)
         if fp and fp.get("error"):
             print(f"\n  {rel}\n    -> skipped, {fp['error']}; rerun later")
             unknown += 1
             continue
-        canon = fp["canon"] if fp else None
-        artist, how = "", ""
-        if canon:
-            artist, title, how = canon["artist"], canon["title"], f"AcoustID fingerprint, score {fp['score']:.2f}"
-        if not artist:
-            artist = next((a for a in (first("artist"), first("albumartist")) if a and not san.is_track_number(a)), "")
-            how = "the file's own tags"
+        artist = next((a for a in (first("artist"), first("albumartist")) if a and not san.is_track_number(a)), "")
+        how = "the file's own tags" if artist else ""
         if not artist and plex:
             hit = plex.lookup(title, base, album, path)
             if hit:
                 artist, album, copy, how = hit[0], hit[1] or album, hit[2], hit[3]
         if not artist:
-            artist, how = mb_artist(title, album) or "", "MusicBrainz, this title on this album"
+            artist = mb_artist(title, album) or ""
+            how = "MusicBrainz, this title on this album" if artist else ""
+        # The sound only confirms (sanitize_tracks.fingerprint_trusted): a match by the artist found
+        # above and of this song; with no artist found, only a match of this song on the album the
+        # file is filed under. Anything else is a wrong AcoustID link or another song: not used.
+        canon = fp["canon"] if fp else None
+        ignored = ""
+        if canon:
+            if artist:
+                trusted = san.fingerprint_trusted(fp, [(artist, title)])
+            else:
+                trusted = san.acoustid is not None and san.acoustid.same_title(title, canon["title"]) \
+                    and bool(canon.get("options")) and bool(san.canonical_album(album, canon["options"]))
+            if trusted:
+                artist, title, how = canon["artist"], canon["title"], f"AcoustID fingerprint, score {fp['score']:.2f}"
+            else:
+                ignored = f"    AcoustID says '{canon['artist']} - {canon['title']}': not confirmed by the name, not used"
+                canon, fp = None, dict(fp, acoustid_id="", canon=None)
         print(f"\n  {rel}")
+        if ignored:
+            print(ignored)
         if not artist:
             unknown += 1
             print("    ? artist unknown: no other copy in Plex, and MusicBrainz has no "
@@ -275,6 +288,8 @@ def main(argv=None):
                 print(f"    duplicate of {os.path.relpath(copy, root)}: {'deleted' if args.apply else 'would be deleted'}")
                 if args.apply:
                     os.remove(path)
+                    san.log_change(root, path, "", tags, artist, title, album, mb_ids.get("musicbrainz_trackid", ""),
+                                   f"repair_numbered_tracks.py: deleted, duplicate of {copy}")
                     san.remove_empty_parents(os.path.dirname(path), base)
                 repaired += 1
                 continue
@@ -284,7 +299,13 @@ def main(argv=None):
                 print("    tag write failed, not moved")
                 unknown += 1
                 continue
-            san.move_file(path, target, base=base)
+            try:
+                moved = san.move_file(path, target, base=base)
+            except FileExistsError:
+                moved = path
+                print(f"    tagged, not moved: {os.path.relpath(target, root)} already exists")
+            san.log_change(root, path, moved, tags, artist, title, album, mb_ids.get("musicbrainz_trackid", ""),
+                           f"repair_numbered_tracks.py (artist from {how})")
         repaired += 1
 
     verb = "repaired" if args.apply else "would repair"

@@ -1938,30 +1938,32 @@ class TestAcoustID(unittest.TestCase):
         return {"artist": "The Rolling Stones", "title": "Out of Time", "mbid": "rec-plain", "artist_id": "rs",
                 "options": [{"album": "Aftermath", "type": "Album", "date": "1966", "secondary": [], "rg_id": "rg-after"}]}
 
-    def test_sanitizer_uses_the_fingerprint_before_the_name(self):
+    def test_sanitizer_uses_a_fingerprint_that_confirms_the_name(self):
         san = self._sanitizer()
-        fp = {"fingerprint": "AQADtEm", "acoustid_id": "aid-1", "score": 0.97, "canon": self._canon()}
+        fp = {"fingerprint": "AQADtEm", "acoustid_id": "aid-1", "score": 0.97, "canon": self._canon(),
+              "artists": ["The Rolling Stones"], "sources": 40}
         with tempfile.TemporaryDirectory() as root:
-            path = os.path.join(root, "P", "Some Channel - whatever this is (official video).mp3")
+            path = os.path.join(root, "P", "Rolling Stones - Out Of Time (official video).mp3")
             os.makedirs(os.path.dirname(path))
             open(path, "wb").close()
             stats = {"applied": 0, "preview": 0, "skipped": 0, "flagged": 0, "unreadable": 0, "errors": 0, "mb_failed": 0,
                      "clean": 0, "fingerprinted": 0, "reidentified": 0}
             written, moved = [], []
-            with patch.object(san, "read_tags", return_value={"artist": ["Some Channel"], "title": ["whatever this is (official video)"]}), \
+            with patch.object(san, "read_tags", return_value={"artist": ["Rolling Stones"], "title": ["Out Of Time (official video)"]}), \
                  patch.object(san, "fingerprint_metadata", return_value=fp), \
-                 patch.object(san, "canonical_metadata", side_effect=AssertionError("names must not be looked up")), \
+                 patch.object(san, "canonical_metadata", side_effect=AssertionError("the sound confirmed the name")), \
                  patch.object(san, "write_tags", side_effect=lambda p, a, t, al, ids=None: written.append((a, t, al, ids)) or True), \
                  patch.object(san, "move_file", side_effect=lambda src, dst, base=None: moved.append(dst) or dst):
                 san.process_track(path, root, "artist_album", True, True, stats)
             self.assertEqual(stats["applied"], 1)
-            self.assertEqual(stats["reidentified"], 1, "the audio was another song than the name said")
+            self.assertEqual(stats.get("disagreed", 0), 0)
             a, t, al, ids = written[0]
             self.assertEqual((a, t, al), ("The Rolling Stones", "Out of Time", "Aftermath"))
             self.assertEqual(ids["musicbrainz_trackid"], "rec-plain")
             self.assertEqual(ids["acoustid_fingerprint"], "AQADtEm")
             self.assertEqual(ids["acoustid_id"], "aid-1")
             self.assertTrue(moved[0].endswith(os.path.join("P", "The Rolling Stones", "Aftermath", "The Rolling Stones - Out Of Time.mp3")), moved[0])
+            self.assertTrue(os.path.isfile(os.path.join(root, san.CHANGE_LOG_NAME)), "applied changes are logged in the music root")
 
     def test_sanitizer_falls_back_to_names_below_the_score_and_stores_the_fingerprint(self):
         san = self._sanitizer()
@@ -2345,3 +2347,452 @@ def test_the_built_dockerfile_installs_fpcalc():
     assert built == open(os.path.join(root, "Dockerfile")).read()
     workflow = open(os.path.join(root, ".github", "workflows", "build.yaml")).read()
     assert "file: ./src/Dockerfile" in workflow
+
+
+def _load_script(name):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        name + "_under_test", os.path.join(os.path.dirname(__file__), "..", "tools", "scripts", name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class TestFingerprintNeverRenamesAnotherSong(unittest.TestCase):
+    """2026-12-14: AcoustID's links named The Dead South's 'Banjo Odyssey' as 'MYTK - Various Artists', COC's
+    'Albatross' as Per Frost's. A fingerprint may confirm a name or an id; it never renames a file another song."""
+
+    STATS = {"applied": 0, "preview": 0, "skipped": 0, "flagged": 0, "unreadable": 0, "errors": 0, "mb_failed": 0,
+             "clean": 0, "fingerprinted": 0, "reidentified": 0}
+
+    def test_names_agree_or_not(self):
+        ac = _load_script("acoustid_client")
+        for a, b in (("Rolling Stones", "The Rolling Stones"), ("Gang Starr Feat. M.O.P.", "Gang Starr"),
+                     ("AC/DC", "ACDC"), ("The Jimi Hendrix Experience", "Jimi Hendrix"), ("Perturbator & Dynatron", "Perturbator and Dynatron")):
+            self.assertTrue(ac.same_artist(a, b), (a, b))
+        for a, b in (("Zakk Wylde", "Zakk Sabbath"), ("MYTK", "The Dead South"), ("Nas", "Nasty C"), ("Per Frost", "Corrosion Of Conformity"), ("", "X"),
+                     ("Queen", "Queen Latifah"), ("Metallica", "Metallica Tribute Band"), ("Earth", "Earth, Wind & Fire"), ("Pink", "Pink Floyd")):
+            self.assertFalse(ac.same_artist(a, b), (a, b))
+        self.assertTrue(ac.same_title("Out Of Time", "Out of Time (2002 remaster)"))
+        self.assertTrue(ac.same_title("Supa Scoopa & Mighty Scoop", "Supa Scoopa and Mighty Scoop"))
+        for a, b in (("Hey Jude (Remastered 2015)", "Hey Jude (2009 Remaster)"), ("Don't Stop Me Now", "Dont Stop Me Now"),
+                     ("T.N.T.", "TNT"), ("Love the Way You Lie ft. Rihanna", "Love the Way You Lie"), ("Song - Part 1 - Remastered", "Song - Part 1")):
+            self.assertTrue(ac.same_title(a, b), (a, b))
+        for a, b in (("Orion", "Orion (live)"), ("Orion", "Orion (Satin Jackets remix)"), ("Banjo Odyssey", "Various Artists"),
+                     ("Song (Club Mix)", "Song (Radio Edit)"), ("Shine On (Parts I-V)", "Shine On (Parts VI-IX)"), ("X", "X (Reprise)"),
+                     ("[Live] Orion", "Orion"), ("Orion", "Orion (Turin, Italy - February 10, 2018)"), ("The Dead South - Achilles", "The Dead South")):
+            self.assertFalse(ac.same_title(a, b), (a, b))
+        dead_south = {"artists": ["The Dead South"], "title": "Achilles"}
+        self.assertTrue(ac.agrees(dead_south, "The Dead South", "The Dead South - Achilles"))
+        self.assertFalse(ac.agrees(dead_south, "Dead South"), "no title: nothing is confirmed")
+        self.assertTrue(ac.agrees(dead_south, "DevilDuck Records", "The Dead South - Achilles"), "an uploader's file")
+        self.assertFalse(ac.agrees(dead_south, "The Dead South", "Banjo Odyssey"))
+        self.assertFalse(ac.agrees({"artists": ["Per Frost"], "title": "Albatross"}, "Corrosion Of Conformity", "Albatross"))
+
+    def test_placeholders(self):
+        ac, san = _load_script("acoustid_client"), _load_script("sanitize_tracks")
+        import listenbrainz_utils as lb
+        names = ["Various Artists", "various artists", "Various artist", "[unknown]", "[anonymous]", "[no artist]",
+                 "Unknown Artist", "The Dead South", "Unknown Pleasures", "Various", "", None, "[traditional]",
+                 "[dunkelbunt]", "[spunge]", "[silence]", "[untitled]"]
+        for name in names:
+            self.assertEqual(ac.is_placeholder(name), san.is_placeholder(name), name)
+        self.assertEqual([n for n in names if ac.is_placeholder(n)],
+                         ["Various Artists", "various artists", "Various artist", "[unknown]", "[anonymous]", "[no artist]",
+                          "Unknown Artist", "[traditional]"])
+        recs = [{"title": "Various Artists", "artist-credit": [{"name": "MYTK", "artist": {"id": "x", "name": "MYTK"}}]},
+                {"title": "Sommer", "artist-credit": [{"name": "?", "artist": {"id": "125ec42a-7229-4250-afc5-e057484327fe", "name": "?"}}]},
+                {"title": "What A Wonderful World", "artist-credit": [{"name": "Various Artists", "artist": {"name": "Various Artists"}}]},
+                {"title": "Banjo Odyssey", "artist-credit": [{"name": "The Dead South", "artist": {"id": "y", "name": "The Dead South"}}]}]
+        self.assertEqual([san._placeholder_recording(r) for r in recs], [True, True, True, False])
+        self.assertEqual([lb._placeholder_recording(r) for r in recs], [True, True, True, False])
+
+    def test_choose_recording_skips_placeholders_and_prefers_the_files_artist(self):
+        ac = _load_script("acoustid_client")
+        results = [{"id": "aid", "score": 0.96, "recordings": [
+            {"id": "rec-va", "title": "Various Artists", "sources": 9, "artists": [{"id": "m", "name": "MYTK"}]},
+            {"id": "rec-unknown", "title": "Albatross", "sources": 9, "artists": [{"id": "125ec42a-7229-4250-afc5-e057484327fe", "name": "x"}]},
+            {"id": "rec-frost", "title": "Albatross", "sources": 5, "artists": [{"id": "f", "name": "Per Frost"}]},
+            {"id": "rec-coc", "title": "Albatross (2023 remaster)", "sources": 1, "artists": [{"id": "c", "name": "Corrosion of Conformity"}]}]}]
+        self.assertEqual(ac.choose_recording(results, "Corrosion Of Conformity", "Albatross")["mbid"], "rec-coc")
+        self.assertEqual(ac.choose_recording(results)["mbid"], "rec-frost")
+        self.assertIsNone(ac.choose_recording([dict(results[0], recordings=results[0]["recordings"][:2])]))
+
+    def _process(self, san, path, root, tags, fp, canon_by_name=None):
+        stats = dict(self.STATS)
+        written, moved = [], []
+        with patch.object(san, "fingerprinting", return_value=True), \
+             patch.object(san, "read_tags", return_value=tags), \
+             patch.object(san, "fingerprint_metadata", return_value=fp), \
+             patch.object(san, "canonical_metadata", return_value=canon_by_name) as by_name, \
+             patch.object(san, "write_tags", side_effect=lambda p, a, t, al, ids=None: written.append((a, t, al, ids)) or True), \
+             patch.object(san, "move_file", side_effect=lambda src, dst, base=None: moved.append(dst) or dst):
+            san.process_track(path, root, "artist_album", True, True, stats)
+        return stats, written, moved, by_name
+
+    def test_a_tagged_file_keeps_its_id_when_acoustid_names_another_song(self):
+        san = _load_script("sanitize_tracks")
+        wrong = {"artist": "MYTK", "title": "Banjo Hour", "mbid": "rec-wrong", "artist_id": "m", "options": []}
+        fp = {"fingerprint": "AQADbanjo", "acoustid_id": "aid-wrong", "score": 0.95, "canon": wrong, "artists": ["MYTK"], "sources": 1}
+        tags = {"artist": ["The Dead South"], "title": ["Banjo Odyssey"], "album": ["Good Company"], "musicbrainz_trackid": ["rec-banjo"]}
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "P", "The Dead South", "Good Company", "The Dead South - Banjo Odyssey.flac")
+            os.makedirs(os.path.dirname(path))
+            open(path, "wb").close()
+            with patch("builtins.print"):
+                stats, written, moved, by_name = self._process(san, path, root, tags, fp)
+        self.assertEqual(written, [("The Dead South", "Banjo Odyssey", "Good Company", {"acoustid_fingerprint": "AQADbanjo"})],
+                         "only the fingerprint is stored: no new id, no acoustid_id of the untrusted link, no rename")
+        self.assertEqual(moved, [])
+        self.assertFalse(by_name.called)
+        self.assertEqual(stats["disagreed"], 1)
+        self.assertIn("rec-wrong", stats["review"][0][1])
+
+    def test_an_untagged_file_is_named_by_name_when_acoustid_disagrees(self):
+        san = _load_script("sanitize_tracks")
+        frost = {"artist": "Per Frost", "title": "Albatross", "mbid": "rec-frost", "artist_id": "f", "options": []}
+        coc = {"artist": "Corrosion of Conformity", "title": "Albatross", "mbid": "rec-coc", "artist_id": "c",
+               "options": [{"album": "Deliverance", "type": "Album", "date": "1994", "secondary": [], "rg_id": "rg-del"}]}
+        fp = {"fingerprint": "AQADalba", "acoustid_id": "aid-frost", "score": 0.93, "canon": frost, "artists": ["Per Frost"], "sources": 2}
+        tags = {"artist": ["Corrosion Of Conformity"], "title": ["Albatross"], "album": ["Deliverance"]}
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "Metal", "Corrosion Of Conformity", "Deliverance", "Corrosion Of Conformity - Albatross.flac")
+            os.makedirs(os.path.dirname(path))
+            open(path, "wb").close()
+            with patch("builtins.print"):
+                stats, written, _, by_name = self._process(san, path, root, tags, fp, canon_by_name=coc)
+        self.assertTrue(by_name.called)
+        a, t, _, ids = written[0]
+        self.assertEqual((a, t, ids["musicbrainz_trackid"]), ("Corrosion of Conformity", "Albatross", "rec-coc"))
+        self.assertNotIn("acoustid_id", ids)
+        self.assertEqual(stats["disagreed"], 1)
+
+    def test_a_file_named_after_a_placeholder_is_flagged_and_left_alone(self):
+        san = _load_script("sanitize_tracks")
+        tags = {"artist": ["MYTK"], "title": ["Various Artists"], "album": ["Good Company"],
+                "musicbrainz_trackid": ["ad51598b-b1bc-4366-99ca-f83ed216b4f2"], "acoustid_fingerprint": ["AQAD"]}
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "P", "MYTK", "Good Company", "MYTK - Various Artists.flac")
+            os.makedirs(os.path.dirname(path))
+            open(path, "wb").close()
+            with patch("builtins.print"), patch.object(san, "fingerprint_metadata", side_effect=AssertionError("not looked at")):
+                stats, written, moved, _ = self._process(san, path, root, tags, None)
+        self.assertEqual((written, moved, stats["flagged"]), ([], [], 1))
+        self.assertIn("placeholder", stats["review"][0][1])
+
+    def test_write_tags_keeps_what_the_file_was(self):
+        import json
+        san = _load_script("sanitize_tracks")
+
+        class Audio(dict):
+            def save(self):
+                self.saved = True
+        audio = Audio(artist=["The Dead South"], title=["Banjo Odyssey"], album=["Good Company"], musicbrainz_trackid=["rec-banjo"])
+        with patch.object(san.mutagen, "File", return_value=audio):
+            self.assertTrue(san.write_tags("/m/P/The Dead South/Good Company/The Dead South - Banjo Odyssey.flac",
+                                           "MYTK", "Wrong", "Good Company", {"musicbrainz_trackid": "rec-wrong"}))
+        previous = json.loads(audio[san.PREVIOUS_TAG][-1])
+        self.assertEqual((previous["artist"], previous["title"], previous["mbid"], previous["file"]),
+                         ("The Dead South", "Banjo Odyssey", "rec-banjo", "The Dead South/Good Company/The Dead South - Banjo Odyssey.flac"))
+        unchanged = Audio(artist=["A"], title=["T"], musicbrainz_trackid=["rec"])
+        with patch.object(san.mutagen, "File", return_value=unchanged):
+            san.write_tags("/m/x.flac", "A", "T", "", {"acoustid_fingerprint": "AQAD"})
+        self.assertNotIn(san.PREVIOUS_TAG, unchanged)
+
+    def test_set_track_id_refuses_a_placeholder(self):
+        tool = _load_script("set_track_id")
+        with tempfile.TemporaryDirectory() as root:
+            src = os.path.join(root, "P", "x.flac")
+            os.makedirs(os.path.dirname(src))
+            open(src, "wb").close()
+            with patch.object(tool.san, "read_tags", return_value={}), \
+                 patch.object(tool.san, "canonical_from_recording", return_value={"placeholder": True, "mbid": "m", "name": "MYTK - Various Artists"}), \
+                 patch.object(tool.san, "write_tags", side_effect=AssertionError("must not write")), patch("builtins.print"):
+                self.assertEqual(tool.main([src, "ad51598b-b1bc-4366-99ca-f83ed216b4f2", "--root", root, "--apply"]), 1)
+
+    def test_app_writes_no_id_the_sound_does_not_confirm(self):
+        import plex_utils
+        match = {"mbid": "rec-frost", "title": "Albatross", "artist": "Per Frost", "artists": ["Per Frost"], "artist_id": "f",
+                 "score": 0.95, "acoustid_id": "aid", "sources": 1}
+        with patch.object(plex_utils.acoustid, "identify", return_value={"fingerprint": "AQAD", "duration": 1, "match": match, "error": ""}), \
+             patch.object(plex_utils.mutagen, "File", side_effect=AssertionError("must not write")):
+            self.assertEqual(plex_utils.identify_file_by_sound("/m/coc.flac", "Corrosion Of Conformity", "Albatross"), "")
+            self.assertEqual(plex_utils.identify_file_by_sound("/m/coc.flac", "Corrosion Of Conformity", "Albatross"), "")
+
+    def test_app_never_downloads_a_placeholder(self):
+        import plex_utils
+        with patch("plex_utils.download_track") as dl, patch("plex_utils.createFolder"), \
+             patch("plex_utils.load_known_artists"), patch("plex_utils.load_mbid_index"):
+            plex_utils.ensure_local_files([{"title": "Various Artists", "artist": "MYTK", "album": "ULTRA BADASS"},
+                                           {"title": "Various artists", "artist": "[unknown]"}], "Party.Freak", "/tmp/music")
+        dl.assert_not_called()
+
+
+class TestPlaylistSyncPushesEachSongOnce(unittest.TestCase):
+    """2026-05-03: 24 Dead South songs went to ListenBrainz as the one recording 'The Dead South'; compilation
+    tracks were looked up by their album artist 'Various Artists'."""
+
+    def test_compilation_tracks_are_looked_up_by_their_own_artist(self):
+        import listenbrainz_utils as lb
+        track = MagicMock(type="track", title="Dead Horse", grandparentTitle="Various Artists", originalTitle="Iron Horse")
+        track.media = [MagicMock(parts=[MagicMock(file="/music/Blue/Various Artists/Take Me Home/Iron Horse - Dead Horse.flac")])]
+        pl = MagicMock(title="Blue"); pl.items.return_value = [track]
+        plex = MagicMock(); plex.playlists.return_value = [pl]
+        with patch("listenbrainz_utils._read_mbid_via_plex", return_value=("", True)):
+            out = lb._load_plex_playlists(plex, "", "/music")
+        self.assertEqual(out[0]["items"][0]["artist"], "Iron Horse")
+        with patch("listenbrainz_utils._mb_search", side_effect=AssertionError("no lookup for a placeholder")):
+            self.assertEqual(lb._lookup_mbid("Various Artists", "Dead Horse"), "")
+            self.assertEqual(lb._lookup_mbid("Unknown Artist", "Dead Horse"), "")
+
+    def test_search_drops_placeholder_recordings(self):
+        import listenbrainz_utils as lb
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"recordings": [
+            {"id": "rec-va", "title": "Various Artists", "artist-credit": [{"name": "MYTK", "artist": {"name": "MYTK"}}]},
+            {"id": "rec-ok", "title": "Dead Horse", "artist-credit": [{"name": "Iron Horse", "artist": {"name": "Iron Horse"}}]}]}
+        with patch.object(lb._session, "get", return_value=resp), patch.object(lb.time, "sleep"):
+            self.assertEqual([r["id"] for r in lb._mb_search("q")], ["rec-ok"])
+
+    def test_one_push_per_recording_and_none_for_a_wrong_match(self):
+        import listenbrainz_utils as lb
+        plex = [{"title": "Blue", "items": [
+            {"title": "The Dead South - Achilles", "artist": "DevilDuck Records", "mbid": "rec-tds"},
+            {"title": "The Dead South - Honey You - [Official Music Video]", "artist": "DevilDuck Records", "mbid": "rec-tds"},
+            {"title": "Orion", "artist": "Metallica", "mbid": "rec-orion"},
+            {"title": "Metallica - Orion", "artist": "Metallica", "mbid": "rec-orion"},
+            {"title": "Various Artists", "artist": "MYTK", "mbid": "ad51598b-b1bc-4366-99ca-f83ed216b4f2"},
+            {"title": "Various artists", "artist": "[unknown]", "mbid": "rec-unknown"}]}]
+        lb._mb_cache.clear()
+        with patch("listenbrainz_utils._load_plex_playlists", return_value=plex), \
+             patch("listenbrainz_utils._load_json_playlists", return_value=[]), \
+             patch("listenbrainz_utils.get_lb_playlists", return_value=[{"title": "Blue", "mbid": "pl-1"}]), \
+             patch("listenbrainz_utils.get_lb_playlist_tracks", return_value=[]), \
+             patch("listenbrainz_utils.add_tracks_to_lb_playlist", return_value=(1, 0)) as add, \
+             patch("listenbrainz_utils.time.sleep"):
+            lb.sync_playlists_to_lb(MagicMock(), "", "tok", "user")
+        self.assertEqual([t["title"] for t in add.call_args.args[2]], ["Orion"])
+
+    @patch("listenbrainz_utils._lb_post")
+    def test_add_posts_each_recording_once(self, post):
+        import listenbrainz_utils as lb
+        matched, skipped = lb.add_tracks_to_lb_playlist("pl", "tok", [{"title": "Orion", "artist": "Metallica", "mbid": "rec-orion"},
+                                                                       {"title": "Orion", "artist": "Metallica", "mbid": "rec-orion"}])
+        self.assertEqual((matched, skipped), (2, 0))
+        self.assertEqual(len(post.call_args.args[2]["playlist"]["track"]), 1)
+
+
+class TestDedupeListenBrainzPlaylists(unittest.TestCase):
+
+    def test_duplicates_and_placeholders(self):
+        tool = _load_script("dedupe_lb_playlists")
+        rec = lambda m, creator="A", title="T": {"identifier": [f"https://musicbrainz.org/recording/{m}"], "creator": creator, "title": title}  # noqa: E731
+        tracks = [rec("a"), rec("b"), rec("a"), rec("va", "MYTK", "Various Artists"), rec("b"), rec("va", "MYTK", "Various Artists"),
+                  {"identifier": "https://musicbrainz.org/recording/u", "creator": "X", "title": "Y",
+                   "extension": {tool.TRACK_EXT: {"artist_identifiers": ["https://musicbrainz.org/artist/125ec42a-7229-4250-afc5-e057484327fe"]}}}]
+        self.assertEqual(tool.find_duplicates(tracks), [(2, 0), (4, 1), (5, 3)])
+        self.assertEqual(tool.find_placeholders(tracks), [3, 5, 6])
+
+
+class TestFingerprintAndNameAgreeOnAnotherId(unittest.TestCase):
+    """A file named 'Led Zeppelin - Dancing Days' whose id is a cover an old name lookup found: name and sound agree on
+    the Led Zeppelin recording, so the id is replaced; a remaster id of the same song is kept."""
+
+    def _run(self, old_rec):
+        san = _load_script("sanitize_tracks")
+        lz = {"artist": "Led Zeppelin", "title": "Dancing Days", "mbid": "rec-lz", "artist_id": "lz", "options": []}
+        fp = {"fingerprint": "AQADdd", "acoustid_id": "aid-lz", "score": 0.97, "canon": lz, "artists": ["Led Zeppelin"], "sources": 30}
+        tags = {"artist": ["Led Zeppelin"], "title": ["Dancing Days"], "musicbrainz_trackid": ["rec-old"]}
+        stats = dict(TestFingerprintNeverRenamesAnotherSong.STATS)
+        written = []
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "P", "Led Zeppelin", "Single", "Led Zeppelin - Dancing Days.flac")
+            os.makedirs(os.path.dirname(path))
+            open(path, "wb").close()
+            with patch.object(san, "fingerprinting", return_value=True), patch.object(san, "read_tags", return_value=tags), \
+                 patch.object(san, "fingerprint_metadata", return_value=fp), \
+                 patch.object(san, "canonical_from_recording", return_value=old_rec), \
+                 patch.object(san, "write_tags", side_effect=lambda p, a, t, al, ids=None: written.append(ids) or True), \
+                 patch.object(san, "move_file", side_effect=lambda src, dst, base=None: dst), patch("builtins.print"):
+                san.process_track(path, root, "artist_album", True, True, stats)
+        return written[0]["musicbrainz_trackid"] if written else None
+
+    def test_a_cover_id_is_replaced(self):
+        self.assertEqual(self._run({"artist": "Temple of Deimos", "title": "Dancing Days (Led Zeppelin)", "mbid": "rec-old", "options": []}), "rec-lz")
+
+    def test_the_same_song_keeps_its_id(self):
+        self.assertEqual(self._run({"artist": "Led Zeppelin", "title": "Dancing Days (remaster)", "mbid": "rec-old",
+                                    "artist_id": "lz", "options": []}), "rec-old")
+
+    def test_the_same_title_by_another_act_is_replaced(self):
+        self.assertEqual(self._run({"artist": "Led Zeppelin", "title": "Dancing Days", "mbid": "rec-old",
+                                    "artist_id": "tribute-band", "options": []}), "rec-lz")
+
+    def test_musicbrainz_down_changes_nothing(self):
+        self.assertIsNone(self._run({"error": "HTTP 503"}), "the file is skipped and retried on the next run")
+
+
+class TestReviewedIdentityRules(unittest.TestCase):
+    """Cases from the independent review of the identity fixes (2026-12-19)."""
+
+    STATS = TestFingerprintNeverRenamesAnotherSong.STATS
+
+    def _process(self, path, root, tags, fp, canon_by_name=None, old_rec=None, write_ok=True):
+        san = _load_script("sanitize_tracks")
+        stats = dict(self.STATS)
+        written, moved, printed = [], [], []
+        with patch.object(san, "fingerprinting", return_value=True), patch.object(san, "read_tags", return_value=tags), \
+             patch.object(san, "fingerprint_metadata", return_value=fp), \
+             patch.object(san, "canonical_metadata", return_value=canon_by_name) as by_name, \
+             patch.object(san, "canonical_from_recording", return_value=old_rec), \
+             patch.object(san, "write_tags", side_effect=lambda p, a, t, al, ids=None: written.append((a, t, al, ids)) or write_ok), \
+             patch.object(san, "move_file", side_effect=lambda src, dst, base=None: moved.append(dst) or dst), \
+             patch("builtins.print", side_effect=lambda *a, **k: printed.append(" ".join(str(x) for x in a))):
+            san.process_track(path, root, "artist_album", True, True, stats)
+        return stats, written, moved, by_name, "\n".join(printed)
+
+    def _file(self, root, *parts):
+        path = os.path.join(root, *parts)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        open(path, "wb").close()
+        return path
+
+    def test_a_wrong_id_does_not_confirm_itself(self):
+        frost = {"artist": "Per Frost", "title": "Albatross", "mbid": "rec-frost", "artist_id": "f", "options": []}
+        coc = {"artist": "Corrosion of Conformity", "title": "Albatross", "mbid": "rec-coc", "artist_id": "c", "options": []}
+        fp = {"fingerprint": "AQAD", "acoustid_id": "aid-frost", "score": 0.93, "canon": frost, "artists": ["Per Frost"], "sources": 1}
+        tags = {"artist": ["Corrosion Of Conformity"], "title": ["Albatross (Official Video)"], "musicbrainz_trackid": ["rec-frost"]}
+        with tempfile.TemporaryDirectory() as root:
+            path = self._file(root, "Metal", "Corrosion Of Conformity", "Deliverance", "Corrosion Of Conformity - Albatross (Official Video).flac")
+            stats, written, moved, by_name, out = self._process(path, root, tags, fp, canon_by_name=coc)
+        self.assertTrue(by_name.called)
+        self.assertEqual((written[0][0], written[0][3]["musicbrainz_trackid"]), ("Corrosion of Conformity", "rec-coc"))
+        self.assertNotIn("acoustid_id", written[0][3])
+        self.assertNotIn("Per Frost", moved[0])
+        self.assertIn("may have come from AcoustID itself", out)
+        self.assertIn("--root", out)
+
+    def test_a_pair_without_a_title_confirms_nothing(self):
+        achilles = {"artist": "The Dead South", "title": "Achilles", "mbid": "rec-achilles", "artist_id": "tds", "options": []}
+        fp = {"fingerprint": "AQAD", "acoustid_id": "aid", "score": 0.97, "canon": achilles, "artists": ["The Dead South"], "sources": 9}
+        tags = {"artist": ["The Dead South"], "musicbrainz_trackid": ["rec-banjo"]}
+        with tempfile.TemporaryDirectory() as root:
+            path = self._file(root, "Blue", "The Dead South", "Good Company", "Banjo Odyssey.flac")
+            stats, written, moved, _, _ = self._process(path, root, tags, fp)
+        self.assertEqual(written, [("The Dead South", "", "", {"acoustid_fingerprint": "AQAD"})])
+        self.assertEqual((moved, stats["disagreed"]), ([], 1))
+
+    def test_a_live_file_is_not_given_the_studio_id(self):
+        studio = {"artist": "The Dead South", "title": "Banjo Odyssey", "mbid": "rec-banjo", "artist_id": "tds", "options": []}
+        fp = {"fingerprint": "AQAD", "acoustid_id": "aid", "score": 0.95, "canon": studio, "artists": ["The Dead South"], "sources": 9}
+        tags = {"artist": ["The Dead South"], "title": ["Banjo Odyssey"]}
+        with tempfile.TemporaryDirectory() as root:
+            path = self._file(root, "Blue", "The Dead South - Banjo Odyssey (Live at Rockpalast, Bonn - 2019).flac")
+            stats, written, moved, _, out = self._process(path, root, tags, fp)
+        self.assertTrue(all("musicbrainz_trackid" not in ids for _, _, _, ids in written), "never the studio id")
+        self.assertTrue(all("Live" in m for m in moved), "it keeps its concert title")
+        self.assertEqual(stats["disagreed"], 1)
+        self.assertIn("rec-banjo --root", out)
+
+    def test_placeholder_tags_with_a_real_file_name_are_fixed_by_name(self):
+        iron = {"artist": "Iron Horse", "title": "Dead Horse", "mbid": "rec-ih", "artist_id": "ih", "options": []}
+        tags = {"artist": ["Various Artists"], "title": ["Dead Horse"]}
+        with tempfile.TemporaryDirectory() as root:
+            path = self._file(root, "Blue", "Various Artists", "Take Me Home", "Iron Horse - Dead Horse.flac")
+            stats, written, _, by_name, _ = self._process(path, root, tags, None, canon_by_name=iron)
+        self.assertEqual(by_name.call_args.args[:2], ("Iron Horse", "Dead Horse"))
+        self.assertEqual(written[0][:2], ("Iron Horse", "Dead Horse"))
+        self.assertEqual(stats["flagged"], 0)
+
+    def test_a_file_whose_tags_cannot_be_written_is_not_moved(self):
+        canon = {"artist": "The Rolling Stones", "title": "Out of Time", "mbid": "rec", "artist_id": "rs", "options": []}
+        tags = {"artist": ["Rolling Stones"], "title": ["Out Of Time (official video)"]}
+        with tempfile.TemporaryDirectory() as root:
+            path = self._file(root, "P", "Rolling Stones - Out Of Time (official video).mp3")
+            stats, _, moved, _, _ = self._process(path, root, tags, None, canon_by_name=canon, write_ok=False)
+        self.assertEqual((moved, stats["errors"], stats["applied"]), ([], 1, 0))
+
+    def test_repair_does_not_take_another_artists_link(self):
+        repair = _load_script("repair_numbered_tracks")
+        san = repair.san
+        frost = {"artist": "Per Frost", "title": "Albatross", "mbid": "rec-frost", "artist_id": "f", "options": []}
+        coc = {"artist": "Corrosion of Conformity", "title": "Albatross", "mbid": "rec-coc", "artist_id": "c",
+               "options": [{"album": "Deliverance", "type": "Album", "date": "1994", "secondary": [], "rg_id": "rg-del"}]}
+        fp = {"fingerprint": "AQAD", "acoustid_id": "aid-frost", "score": 0.93, "canon": frost, "artists": ["Per Frost"], "sources": 1}
+        written = []
+        with tempfile.TemporaryDirectory() as root:
+            self._file(root, "Metal", "05", "Deliverance", "05 - Albatross.flac")
+            tags = {"artist": ["05"], "albumartist": ["Corrosion Of Conformity"], "title": ["Albatross"], "album": ["Deliverance"]}
+            with patch.object(san, "read_tags", return_value=tags), patch.object(san, "fingerprint_metadata", return_value=fp), \
+                 patch.object(san, "canonical_metadata", return_value=coc), \
+                 patch.object(san, "write_tags", side_effect=lambda p, a, t, al, ids=None: written.append((a, t, al, ids)) or True), \
+                 patch.object(san, "move_file", side_effect=lambda src, dst, base=None: dst), \
+                 patch.dict(os.environ, {"PLEX_URL": "", "PLEX_TOKEN": ""}), patch("builtins.print"):
+                repair.main(["--root", root, "--apply"])
+        self.assertEqual((written[0][0], written[0][3]["musicbrainz_trackid"]), ("Corrosion of Conformity", "rec-coc"))
+        self.assertNotIn("acoustid_id", written[0][3])
+
+    def test_a_conflicting_id_protects_the_songs_real_entries(self):
+        import listenbrainz_utils as lb
+        plex = [{"title": "Blue", "items": [
+            {"title": "The Dead South - Achilles", "artist": "DevilDuck Records", "mbid": "rec-tds"},
+            {"title": "The Dead South - Honey You", "artist": "DevilDuck Records", "mbid": "rec-tds"}]}]
+        lb_tracks = [{"title": "Achilles", "creator": "The Dead South", "mbid": "rec-achilles", "index": 0, "album": "", "duration": None},
+                     {"title": "Honey You", "creator": "The Dead South", "mbid": "rec-honey", "index": 1, "album": "", "duration": None},
+                     {"title": "The Dead South", "creator": "The Dead South", "mbid": "rec-tds", "index": 2, "album": "", "duration": None}]
+        lb._mb_cache.clear()
+        with patch("listenbrainz_utils._load_plex_playlists", return_value=plex), \
+             patch("listenbrainz_utils._load_json_playlists", return_value=[]), \
+             patch("listenbrainz_utils.get_lb_playlists", return_value=[{"title": "Blue", "mbid": "pl-1"}]), \
+             patch("listenbrainz_utils.get_lb_playlist_tracks", return_value=lb_tracks), \
+             patch("listenbrainz_utils.add_tracks_to_lb_playlist", return_value=(0, 0)) as add, \
+             patch("listenbrainz_utils.remove_track_from_lb_playlist") as remove, \
+             patch("listenbrainz_utils.time.sleep"):
+            lb.sync_playlists_to_lb(MagicMock(), "", "tok", "user", remove_extra=True)
+        remove.assert_not_called()
+        add.assert_not_called()
+
+    def test_copies_of_one_song_are_not_a_conflict(self):
+        import listenbrainz_utils as lb
+        for a, b in (("Hey Jude (Remastered 2015)", "Hey Jude (2009 Remaster)"), ("The Dead South - Achilles", "Achilles (Official Video)"),
+                     ("Achilles", "The Dead South - Achilles")):
+            self.assertEqual(lb._conflicting_ids([({"title": a}, "rec"), ({"title": b}, "rec")]), {}, (a, b))
+        for a, b in (('"Goddamn" - 20 Watt Tombstone', "Goddamn"), ("Devil's Daughter (holy War)", "Devil\u2019s Daughter"),
+                     ("Gunshots by Computer (Saul Williams)", "Gunshots by Computer"), ("Smooth (feat. Rob Thomas)", "Smooth ft. Rob Thomas"),
+                     ("Marching the Hate Machines (Into the Sun) (feat. The Flaming Lips)",
+                      "Thievery Corporation - Marching the Hate Machines (Into the Sun) ft. The Flaming Lips [Official]")):
+            self.assertEqual(lb._conflicting_ids([({"title": a}, "rec"), ({"title": b}, "rec")]), {}, (a, b))
+        for a, b in (("The Dead South - Achilles", "The Dead South - Honey You - [Official Music Video]"),
+                     ('"Goddamn" - 20 Watt Tombstone', '"Now She\'s Gone" - 20 Watt Tombstone')):
+            self.assertIn("rec", lb._conflicting_ids([({"title": a}, "rec"), ({"title": b}, "rec")]), (a, b))
+
+    def test_track_artist_is_read_without_reloading_plex_items(self):
+        import listenbrainz_utils as lb
+
+        class Partial:
+            def __init__(self):
+                self.originalTitle, self.grandparentTitle = None, "Metallica"
+
+            def __getattribute__(self, name):
+                if name in ("originalTitle", "grandparentTitle") and object.__getattribute__(self, "__dict__").get(name) is None:
+                    raise AssertionError("plexapi would reload the item here")
+                return object.__getattribute__(self, name)
+        self.assertEqual(lb._plex_track_artist(Partial()), "Metallica")
+
+    def test_posts_are_never_resent(self):
+        import listenbrainz_utils as lb
+        retry = lb._session.get_adapter("https://api.listenbrainz.org").max_retries
+        self.assertEqual(set(retry.allowed_methods), {"GET"})
+        self.assertEqual(retry.other, 0, "errors urllib3 cannot classify are not retried either")
+
+    def test_bracketed_real_names_are_not_placeholders(self):
+        import listenbrainz_utils as lb
+        dedupe = _load_script("dedupe_lb_playlists")
+        self.assertFalse(lb._junk_identity({"artist": "[dunkelbunt]", "title": "Cinnamon Girl"}))
+        self.assertFalse(lb._junk_identity({"artist": "Nine Inch Nails", "title": "[silence]"}))
+        self.assertTrue(lb._junk_identity({"artist": "[unknown]", "title": "Sommer"}))
+        self.assertTrue(lb._junk_identity({"artist": "MYTK", "title": "Various Artists"}))
+        self.assertFalse(lb._junk_identity({"artist": "Various Artists", "title": "Dead Horse"}), "a compilation's album artist")
+        self.assertEqual(dedupe.find_placeholders([{"creator": "[dunkelbunt]", "title": "Cinnamon Girl"},
+                                                   {"creator": "Nine Inch Nails", "title": "[silence]"},
+                                                   {"creator": "MYTK", "title": "Various Artists"}]), [2])

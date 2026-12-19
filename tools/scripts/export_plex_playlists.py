@@ -20,6 +20,18 @@ from plexapi.server import PlexServer
 DEFAULT_OUTPUT = os.path.join(os.path.dirname(__file__), "..", "..", "src", "plex_playlists.json")
 
 
+
+def _plex_track_artist(track):
+    """Same as listenbrainz_utils._plex_track_artist: originalTitle (the track artist on a compilation),
+    else grandparentTitle, reading only what Plex sent so plexapi does not reload every item."""
+    loaded = getattr(track, "__dict__", None) or {}
+    for attr in ("originalTitle", "grandparentTitle"):
+        value = loaded[attr] if attr in loaded else getattr(track, attr, None)
+        if isinstance(value, str) and value.strip():
+            return value
+    return ""
+
+
 def main():
     parser = argparse.ArgumentParser(description="Export Plex audio playlists to plex_playlists.json.")
     parser.add_argument("output", nargs="?", default=DEFAULT_OUTPUT,
@@ -42,8 +54,10 @@ def main():
             items = pl.items()
         except Exception:
             continue
+        # The track artist, as the playlist sync reads it (listenbrainz_utils._plex_track_artist):
+        # on a compilation the album artist is "Various Artists".
         tracks = [
-            {"title": t.title, "artist": getattr(t, "grandparentTitle", None) or "Unknown Artist"}
+            {"title": t.title, "artist": _plex_track_artist(t) or "Unknown Artist"}
             for t in items
             if getattr(t, "type", None) == "track"
         ]

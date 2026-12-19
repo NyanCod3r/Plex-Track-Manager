@@ -49,6 +49,8 @@ def show(path, tags):
     print(f"  {path}")
     for key in ("artist", "title", "album", "musicbrainz_trackid", "acoustid_id"):
         print(f"    {key:20} {first(key) or '(none)'}")
+    for previous in tags.get(san.PREVIOUS_TAG) or []:
+        print(f"    {'was':20} {previous}")
     print(f"    {'fingerprint':20} {'stored' if first(acoustid.FINGERPRINT_TAG if acoustid else 'acoustid_fingerprint') else '(none)'}")
     if acoustid is not None and acoustid.enabled():
         ident = acoustid.identify(path, first("artist"), first("title"), min_score=0.0)
@@ -93,6 +95,9 @@ def main(argv=None):
     if canon and canon.get("error"):
         print(f"MusicBrainz could not be reached ({canon['error']}); try again later")
         return 1
+    if canon and canon.get("placeholder"):
+        print(f"MusicBrainz recording {mbid} is a placeholder ('{canon['name']}'), not a song: pick the real recording")
+        return 1
     if not canon or not canon.get("artist") or not canon.get("title"):
         print(f"MusicBrainz has no recording {mbid}")
         return 1
@@ -123,6 +128,8 @@ def main(argv=None):
     print(f"  artist : {artist}\n  title  : {title}\n  album  : {album}  [{album_type}]\n  MBID   : {mbid}")
     print(f"  fingerprint: {'computed, will be stored' if fp else 'not available (fpcalc missing or file unreadable)'}")
     print(f"  -> {target}")
+    if not inside:
+        print("  (not under --root / MUSIC_PATH: retagged and renamed where it is, not filed under its artist)")
     if not args.apply:
         print("Dry run: add --apply to do it.")
         return 0
@@ -137,6 +144,8 @@ def main(argv=None):
         moved = path
     else:
         print(f"  tagged and moved to {moved}")
+    if inside or os.environ.get("SANITIZE_LOG"):
+        san.log_change(root, path, moved, tags, artist, title, album, mbid, "set_track_id.py (chosen by hand)")
     if args.submit:
         user_key = os.environ.get("ACOUSTID_USER_KEY", "").strip()
         if not fp or acoustid is None or not acoustid.api_key():

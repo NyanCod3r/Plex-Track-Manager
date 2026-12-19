@@ -23,6 +23,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+from acoustid_client import PLACEHOLDER_ARTIST_IDS, is_placeholder, is_special_purpose
 from common_utils import (
     load_sync_state,
     save_sync_state,
@@ -59,13 +60,19 @@ mb_stats = {"unreachable": 0}   # lookups skipped this cycle because MusicBrainz
 
 
 def _make_session() -> requests.Session:
-    """Create a requests.Session with retry-on-connection-reset behaviour."""
+    """
+    Create a requests.Session with retry-on-connection-reset behaviour. Only
+    GETs are re-sent: a POST the server may already have applied must not be
+    repeated (/item/delete removes by position, so a repeat deletes the next
+    song; /item/add appends, so a repeat adds the tracks twice).
+    """
     session = requests.Session()
     retry = Retry(
         total=2,
         backoff_factor=2,
         status_forcelist=[500, 502, 504],
-        allowed_methods=["GET", "POST"],
+        allowed_methods=["GET"],
+        other=0,  # errors urllib3 cannot classify (TLS errors while reading the answer) ignore allowed_methods
         raise_on_status=False,
         respect_retry_after_header=True,
     )
@@ -343,12 +350,26 @@ def _pick_recording(recs: list, artist: str, title: str, exact_only: bool, studi
     return recs[0].get("id", "")
 
 
+def _placeholder_recording(rec: dict) -> bool:
+    """A MusicBrainz recording that is no real song: titled or credited like a placeholder ("Various Artists"
+    by MYTK, anything by "[unknown]"). Identical to sanitize_tracks._placeholder_recording (parity test)."""
+    if is_placeholder(rec.get("title") or ""):
+        return True
+    for credit in rec.get("artist-credit") or []:
+        if isinstance(credit, dict):
+            artist = credit.get("artist") or {}
+            if is_placeholder(credit.get("name") or "") or is_placeholder(artist.get("name") or "") \
+                    or artist.get("id") in PLACEHOLDER_ARTIST_IDS:
+                return True
+    return False
+
+
 def _mb_search(query: str) -> Optional[list]:
     """
     Execute one MusicBrainz recording search.
     Returns the recordings (possibly []), or None when MusicBrainz could not be
     reached (503 "busy", 429, 5xx, network error) after MB_MAX_ATTEMPTS tries.
-    A None must never be cached as a miss.
+    A None must never be cached as a miss. Placeholder recordings are dropped.
     """
     global _mb_last_request, _mb_consecutive_failures, _mb_down_until
     now = time.time()
@@ -369,7 +390,7 @@ def _mb_search(query: str) -> Optional[list]:
             _mb_last_request = time.time()
             if resp.status_code == 200:
                 _mb_consecutive_failures = 0
-                return resp.json().get("recordings", []) or []
+                return [rec for rec in (resp.json().get("recordings", []) or []) if not _placeholder_recording(rec)]
             if resp.status_code in (429, 503) or resp.status_code >= 500:
                 # MusicBrainz says how long to wait; its servers shed load with 503s.
                 try:
@@ -423,6 +444,8 @@ def _lookup_mbid(artist: str, title: str) -> Optional[str]:
     None when MusicBrainz could not be reached (not cached, counted in
     mb_stats["unreachable"], so the next cycle tries again).
     """
+    if is_placeholder(artist) or is_placeholder(title):
+        return ""  # "Various Artists" (a compilation's album artist), "Unknown Artist": no song can be looked up by it
     cache_key = (_normalize(artist), _normalize(title))
     if cache_key in _mb_cache:
         return _mb_cache[cache_key]
@@ -863,11 +886,15 @@ def add_tracks_to_lb_playlist(playlist_mbid: str, lb_token: str, tracks: list, u
     Returns (matched_count, skipped_count).
     """
     jspf_tracks = []
-    skipped = 0
+    skipped = matched = 0
+    pushed = set()
     for t in tracks:
         mbid = _track_mbid(t)
         if mbid:
-            jspf_tracks.append(_to_jspf_track(t, mbid))
+            matched += 1
+            if mbid not in pushed:  # a .flac and an .mp3 of one song: the recording goes on the playlist once
+                pushed.add(mbid)
+                jspf_tracks.append(_to_jspf_track(t, mbid))
             continue
         skipped += 1
         if mbid is None:
@@ -887,7 +914,7 @@ def add_tracks_to_lb_playlist(playlist_mbid: str, lb_token: str, tracks: list, u
         if len(jspf_tracks) > MAX_TRACKS_PER_ADD:
             time.sleep(0.5)
 
-    return len(jspf_tracks), skipped
+    return matched, skipped
 
 
 def remove_track_from_lb_playlist(playlist_mbid: str, lb_token: str, track_index: int) -> bool:
@@ -1055,6 +1082,19 @@ def _save_tag_cache(path: str, cache: dict) -> None:
         logging.warning(f"[LB] Could not save the Plex tag cache '{path}': {exc}")
 
 
+def _plex_track_artist(track) -> str:
+    """The track's own artist: Plex's originalTitle when it has one (on a compilation grandparentTitle is the
+    album artist, "Various Artists"), else grandparentTitle; "" when Plex has neither."""
+    loaded = getattr(track, "__dict__", None) or {}
+    for attr in ("originalTitle", "grandparentTitle"):
+        # What Plex sent: plexapi reloads a partial object (a playlist item) when a None attribute is read,
+        # one more request per track.
+        value = loaded[attr] if attr in loaded else getattr(track, attr, None)
+        if isinstance(value, str) and value.strip():
+            return value
+    return ""
+
+
 def _track_file_mbid(plex, track, music_path: str, plex_music_path: str, tag_cache: dict) -> Tuple[str, bool, str, str]:
     """
     The recording id in a Plex track's file tags: read from the file when it
@@ -1072,8 +1112,7 @@ def _track_file_mbid(plex, track, music_path: str, plex_music_path: str, tag_cac
             mbid = _read_file_mbid(path)
             if not mbid:
                 # No id in the tags: the sound says what it is, once, and the id goes into the file.
-                mbid = identify_file_by_sound(path, getattr(track, "originalTitle", None) or getattr(track, "grandparentTitle", "") or "",
-                                              getattr(track, "title", "") or "")
+                mbid = identify_file_by_sound(path, _plex_track_artist(track), getattr(track, "title", "") or "")
             return mbid, True, path, plex_file
     mbid, read_ok = _read_mbid_via_plex(plex, track, tag_cache)
     return mbid, read_ok, "", plex_file
@@ -1118,7 +1157,7 @@ def _load_plex_playlists(plex, music_path: str = "", plex_music_path: str = "", 
                     sample_plex_file = sample_plex_file or plex_file
                 tagged += bool(mbid)
                 untagged += not mbid
-                tracks.append({"title": t.title, "artist": getattr(t, "grandparentTitle", None) or "Unknown Artist",
+                tracks.append({"title": t.title, "artist": _plex_track_artist(t) or "Unknown Artist",
                                "mbid": mbid, "file": plex_file, "local": local, "tag_read": read_ok,
                                "rating_key": getattr(t, "ratingKey", None)})
             if tracks:
@@ -1156,6 +1195,57 @@ def _title_key(title: str) -> str:
     """Playlist title identity: case and punctuation ignored, letters of any script kept."""
     text = unicodedata.normalize("NFKC", str(title or "")).casefold()
     return re.sub(r"[\W_]+", "", text) or text.strip()
+
+
+def _junk_identity(track: dict) -> bool:
+    """A Plex track whose file names no real song: titled like a placeholder ("MYTK - Various Artists") or by a
+    MusicBrainz special-purpose artist ("[unknown]"). Plex's "Various Artists" album artist alone is no reason:
+    a compilation track's file can still carry its real recording id."""
+    return is_placeholder(track.get("title")) or is_special_purpose(track.get("artist"))
+
+
+_UPLOAD_WORDS = frozenset({"official", "video", "audio", "lyric", "lyrics", "hd", "hq", "4k", "remaster", "remastered",
+                           "version", "original", "mix", "explicit", "clean", "music", "visualizer", "full", "album", "single"})
+
+
+# A guest credit, however it is spelled: "(feat. X)", "[ft. X]", "(with X)", " ft. X", " featuring X".
+_GUEST_CREDIT = re.compile(r"[\(\[]\s*(?:feat\.?|ft\.?|featuring|with)\s[^\)\]]*[\)\]]"
+                           r"|\s+(?:feat\.?|ft\.?|featuring)\s+[^\(\)\[\]]*", re.IGNORECASE)
+
+
+def _song_words(title: str) -> set:
+    """The words that name the song: case, accents and punctuation ignored, guest credits, upload and release
+    words and years dropped."""
+    title = _GUEST_CREDIT.sub(" ", str(title or ""))
+    return {w for w in _normalize(title).split() if w not in _UPLOAD_WORDS and not re.fullmatch(r"(?:19|20)\d\d", w)}
+
+
+def _same_song_title(a: str, b: str) -> bool:
+    """
+    Two Plex titles could be copies of one song: the words of one contain the
+    words of the other, whatever order and wrapping ("Achilles" in "The Dead
+    South - Achilles", '"Goddamn" - 20 Watt Tombstone', "Devil's Daughter (holy
+    War)", "Hey Jude (Remastered 2015)"). Deliberately lenient: a correct id
+    must never be blocked, while different songs ("The Dead South - Achilles",
+    "The Dead South - Honey You") still differ.
+    """
+    wa, wb = _song_words(a), _song_words(b)
+    return not wa or not wb or wa <= wb or wb <= wa
+
+
+def _conflicting_ids(pairs: list) -> dict:
+    """
+    {recording id: titles} for ids that different songs of one playlist resolved
+    to: 24 Dead South songs pushed as the one recording "The Dead South" is a
+    wrong match, so the id is pushed for none of them. Copies of one song (a
+    .flac and an .mp3, "Achilles" and "The Dead South - Achilles") are not a conflict.
+    """
+    titles: Dict[str, list] = {}
+    for track, mbid in pairs:
+        if mbid:
+            titles.setdefault(mbid, []).append(str(track.get("title") or ""))
+    return {mbid: ts for mbid, ts in titles.items()
+            if any(not _same_song_title(a, b) for i, a in enumerate(ts) for b in ts[i + 1:])}
 
 
 def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: str, mb_cache_file: str = "",
@@ -1220,9 +1310,23 @@ def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: 
     for pl in merged:
         name = pl["title"]
         tracks, live_fixed, live_unresolved = _substitute_live(pl["items"], name)
+        junk = [t for t in tracks if _junk_identity(t)]
+        if junk:
+            # Never pushed, and they protect nothing: their ListenBrainz entries are removed like any other.
+            tracks = [t for t in tracks if not _junk_identity(t)]
+            logging.warning(f"{tag} '{name}': {len(junk)} file(s) named after a MusicBrainz placeholder, not a song "
+                            f"(e.g. '{junk[0].get('artist')} - {junk[0].get('title')}'): not pushed. Tag them with "
+                            "tools/scripts/set_track_id.py or delete them.")
         live_total += len(live_fixed)
         live_done = []  # replaced live tracks whose studio recording is on ListenBrainz now
         try:
+            resolved = [(t, _track_mbid(t)) for t in tracks]  # each track's id once: file tag, else a name lookup
+            resolved_id = {id(t): mbid for t, mbid in resolved}
+            conflicts = _conflicting_ids(resolved)
+            for cid, titles in conflicts.items():
+                logging.warning(f"{tag} '{name}': {len(titles)} different songs resolve to one recording {cid} "
+                                f"({'; '.join(sorted(set(titles))[:4])}): a wrong id in their tags or a wrong name "
+                                "match, not pushed. Tag each file with tools/scripts/set_track_id.py.")
             if name in existing:
                 mbid = existing[name]
                 time.sleep(0.5)  # avoid 429 on rapid sequential playlist fetches
@@ -1232,15 +1336,26 @@ def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: 
                 lb_name_set = {(_normalize(t["creator"]), _normalize(t["title"])) for t in lb_tracks}
 
                 missing, want_mbids, want_names_without_id, unidentified = [], set(), set(), list(live_unresolved)
+                queued = set()  # each recording is added once, however many Plex tracks resolve to it
+                conflicted = 0
                 want_names_without_id.update((_normalize(t.get("artist", "")), _normalize(t.get("title", "")))
                                              for t in live_unresolved)
                 for t in tracks:
-                    track_mbid = _track_mbid(t)
+                    track_mbid = resolved_id[id(t)]
                     name_key = (_normalize(t.get("artist", "")), _normalize(t.get("title", "")))
+                    if track_mbid and track_mbid in conflicts:
+                        # A wrong match: not pushed, and nothing is removed on a guess. The song is
+                        # treated as unidentified, so its real ListenBrainz entry is kept by name.
+                        want_mbids.add(track_mbid)
+                        unidentified.append(t)
+                        want_names_without_id.add(name_key)
+                        conflicted += 1
+                        continue
                     if track_mbid:
                         want_mbids.add(track_mbid)
-                        if track_mbid in lb_mbid_set:
+                        if track_mbid in lb_mbid_set or track_mbid in queued:
                             continue
+                        queued.add(track_mbid)
                     else:
                         unidentified.append(t)
                         want_names_without_id.add(name_key)
@@ -1248,7 +1363,7 @@ def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: 
                             continue
                     missing.append(t)
                 _save_mb_cache(mb_cache_file)
-                unidentified_total += len(unidentified)
+                unidentified_total += len(unidentified) - conflicted
 
                 extra = []
                 if remove_extra:
@@ -1288,7 +1403,7 @@ def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: 
                         added, skipped_tracks = add_tracks_to_lb_playlist(mbid, lb_token, missing, unmatched_out=pl_unmatched)
                         _save_unmatched(unmatched_file, name, pl_unmatched)
                 pushed = added == len(missing) - skipped_tracks
-                live_done = [t for t in live_fixed if t["mbid"] in lb_mbid_set or (pushed and t in missing)]
+                live_done = [t for t in live_fixed if t["mbid"] in lb_mbid_set or (pushed and t["mbid"] in queued)]
                 if missing or extra:
                     logging.info(f"{tag} Updated '{name}': {added} added, {len(extra)} removed"
                                  + (f", {skipped_tracks} skipped (no MBID)" if skipped_tracks else ""))
@@ -1299,26 +1414,30 @@ def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: 
                     logging.debug(f"[LB] Skipped '{name}': already in sync")
                     skipped += 1
             else:
+                # Each recording once; an id different songs resolve to, none of them (M19).
+                will_push = {track_mbid for _, track_mbid in resolved if track_mbid and track_mbid not in conflicts}
+                skipped_tracks = sum(1 for _, track_mbid in resolved if not track_mbid)
                 if dry_run:
-                    logging.info(f"{tag} Would create '{name}' with {len(tracks)} track(s)")
+                    logging.info(f"{tag} Would create '{name}' with {len(will_push)} recording(s) from {len(tracks)} track(s)")
                     created += 1
-                    added_total += len(tracks)
-                    live_done = live_fixed
+                    added_total += len(will_push)
+                    live_done = [t for t in live_fixed if t.get("mbid") in will_push]
                     continue
                 mbid = create_lb_playlist(lb_token, name)
                 if not mbid:
                     logging.error(f"[LB] Failed to create playlist '{name}'")
                     errors += 1
                     continue
-                pl_unmatched = []
-                matched, skipped_tracks = add_tracks_to_lb_playlist(mbid, lb_token, tracks, unmatched_out=pl_unmatched)
-                _save_unmatched(unmatched_file, name, pl_unmatched)
+                # The ids resolved above are passed on, so nothing is looked up twice.
+                push = [dict(t, mbid=track_mbid) for t, track_mbid in resolved if track_mbid in will_push]
+                add_tracks_to_lb_playlist(mbid, lb_token, push)  # raises when ListenBrainz refuses: nothing is counted
+                _save_unmatched(unmatched_file, name, [{"artist": t.get("artist", ""), "title": t.get("title", "")}
+                                                       for t, track_mbid in resolved if track_mbid == ""])
                 _save_mb_cache(mb_cache_file)
-                logging.info(f"[LB] Created '{name}': {matched} added, {skipped_tracks} skipped (no MBID)")
+                logging.info(f"[LB] Created '{name}': {len(will_push)} added, {skipped_tracks} skipped (no MBID)")
                 created += 1
-                added_total += matched
-                if matched == len(tracks) - skipped_tracks:
-                    live_done = live_fixed
+                added_total += len(will_push)
+                live_done = [t for t in live_fixed if t.get("mbid") in will_push]
         except Exception as exc:
             logging.error(f"[LB] Error processing playlist '{name}': {exc}")
             errors += 1

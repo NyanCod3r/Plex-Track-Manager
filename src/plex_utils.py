@@ -386,16 +386,29 @@ def _fingerprint_check(filepath: str, artist_name: str, track_name: str, mb_ids:
     return False, f"fingerprint says '{match['artist']} - {match['title']}' (AcoustID score {match['score']:.2f})", tags
 
 
+_sound_refused: set = set()  # files whose fingerprint named another song than their name: not asked again this run
+
+
 def identify_file_by_sound(path: str, artist: str = "", title: str = "") -> str:
     """
-    Give a file that has no recording id one by its fingerprint. The recording
-    and artist ids and the fingerprint are written to its tags; names are left
-    to the sanitizer. Returns the recording id, or "" when AcoustID is off,
-    unreachable or not sure enough (acoustid.MIN_SCORE).
+    Give a file that has no recording id one by its fingerprint, when the
+    fingerprint confirms the file's artist and title (acoustid.agrees). The
+    recording and artist ids and the fingerprint are written to its tags; names
+    are left to the sanitizer. Returns the recording id, or "" when AcoustID is
+    off, unreachable, not sure enough (acoustid.MIN_SCORE), or names another
+    song: AcoustID's links are user-submitted and some are wrong, so a
+    disagreement leaves the file to the name lookup instead.
     """
+    if path in _sound_refused:
+        return ""
     ident = acoustid.identify(path, artist, title)
     match = (ident or {}).get("match")
     if not match:
+        return ""
+    if not acoustid.agrees(match, artist, title):
+        _sound_refused.add(path)
+        logging.info(f"\U0001F3B5 [MBID] '{os.path.basename(path)}': AcoustID says '{match['artist']} - {match['title']}', "
+                     f"the file is '{artist} - {title}': not trusted, no id written")
         return ""
     try:
         audio = mutagen.File(path, easy=True)
@@ -508,6 +521,12 @@ def ensure_local_files(tracks: list, playlist_name: str, music_path: str):
     quarantine_dir = os.environ.get("QUARANTINE_PATH", "").strip() or os.path.join(music_path, "_quarantine")
 
     for track in tracks:
+        if acoustid.is_placeholder(track.get("title")) or acoustid.is_placeholder(track.get("artist")):
+            # "MYTK - Various Artists" on a ListenBrainz playlist is MusicBrainz's placeholder, no song:
+            # a YouTube search for it can only download something random.
+            logging.info(f"\u23ED\uFE0F  [{playlist_name}] Not downloading '{track.get('artist')} - {track.get('title')}': "
+                         "a MusicBrainz placeholder, not a song")
+            continue
         track_name = strip_track_prefix(strip_words(clean_track_title(track.get("title", "")))) or "Unknown Track"
         artist_name = strip_track_prefix(strip_words(track.get("artist", ""))) or "Unknown Artist"
         album_name = normalize_album(strip_words(track.get("album", "")))

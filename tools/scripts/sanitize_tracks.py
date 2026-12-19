@@ -28,15 +28,18 @@ Requires: mutagen, requests.
 """
 
 import argparse
+import json
 import logging
 import os
 import re
+import shlex
 import unicodedata
 import shutil
 import sys
 import time
 
 import mutagen
+import mutagen.easyid3
 import requests
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -118,6 +121,56 @@ FOLDER_STRUCTURES = {
 }
 
 log = logging.getLogger("sanitize")
+
+# MusicBrainz's placeholders: a recording titled or credited like this is no song
+# ("Various Artists" by MYTK is a recording on MusicBrainz), so it is never a
+# match, by name or by sound. Identical to acoustid_client (parity test).
+PLACEHOLDER_ARTIST_IDS = frozenset({
+    "89ad4ac3-39f7-470e-963a-56509c546377",  # Various Artists
+    "125ec42a-7229-4250-afc5-e057484327fe",  # [unknown]
+})
+_PLACEHOLDER_KEYS = frozenset({"variousartists", "variousartist", "unknownartist"})
+_SPECIAL_PURPOSE = frozenset({"[unknown]", "[anonymous]", "[no artist]", "[traditional]", "[data]", "[dialogue]"})
+
+# Before a file's artist, title or recording id is changed, what it was is kept
+# in this tag (newest last, up to PREVIOUS_KEEP entries), and every applied
+# change is appended to CHANGE_LOG_NAME in the music root (or $SANITIZE_LOG),
+# so what a run did can be read afterwards and a wrong change undone.
+PREVIOUS_TAG = "ptm_previous"
+PREVIOUS_KEEP = 5
+CHANGE_LOG_NAME = ".ptm_changes.jsonl"
+try:
+    mutagen.easyid3.EasyID3.RegisterTXXXKey(PREVIOUS_TAG, "PTM_PREVIOUS")
+except Exception:  # noqa: BLE001 - already registered
+    pass
+
+
+def is_placeholder(name):
+    """
+    True for a name that stands for "no real artist or song": "Various Artists",
+    Plex's "Unknown Artist", or one of MusicBrainz's special-purpose artists
+    ("[unknown]", "[anonymous]", "[no artist]", "[traditional]", "[data]",
+    "[dialogue]"). Other bracketed names are real: "[dunkelbunt]", "[silence]".
+    Identical in result to acoustid_client.is_placeholder (parity test).
+    """
+    text = unicodedata.normalize("NFKC", str(name or "")).strip()
+    if not text:
+        return False
+    key = re.sub(r"[\W_]+", "", text.casefold()) or text.casefold().strip()
+    return text.casefold() in _SPECIAL_PURPOSE or key in _PLACEHOLDER_KEYS
+
+
+def _placeholder_recording(rec):
+    """A MusicBrainz recording that is no real song: titled or credited like a placeholder."""
+    if is_placeholder(rec.get("title") or ""):
+        return True
+    for credit in rec.get("artist-credit") or []:
+        if isinstance(credit, dict):
+            artist = credit.get("artist") or {}
+            if is_placeholder(credit.get("name") or "") or is_placeholder(artist.get("name") or "") \
+                    or artist.get("id") in PLACEHOLDER_ARTIST_IDS:
+                return True
+    return False
 
 
 def setup_logging(verbose=False):
@@ -398,14 +451,60 @@ def read_tags(path):
     return tags
 
 
+def _first_tag(audio, key):
+    try:
+        return str((audio.get(key) or [""])[0])
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _remember_previous(path, audio, artist, title, mb_ids):
+    """Keep what the file was in PREVIOUS_TAG when its artist, title or recording id is about to change."""
+    old = {"artist": _first_tag(audio, "artist"), "title": _first_tag(audio, "title"),
+           "album": _first_tag(audio, "album"), "albumartist": _first_tag(audio, "albumartist"),
+           "mbid": _first_tag(audio, "musicbrainz_trackid")}
+    new_mbid = (mb_ids or {}).get("musicbrainz_trackid") or old["mbid"]
+    if (old["artist"], old["title"], old["mbid"]) == (artist, title, new_mbid) or not any(old.values()):
+        return
+    old["file"] = "/".join(os.path.normpath(path).split(os.sep)[-3:])  # the old artist/album folders and name
+    old["date"] = time.strftime("%Y-%m-%d %H:%M")
+    try:
+        history = [str(v) for v in (audio.get(PREVIOUS_TAG) or [])]
+        audio[PREVIOUS_TAG] = (history + [json.dumps(old, ensure_ascii=False, sort_keys=True)])[-PREVIOUS_KEEP:]
+    except Exception as exc:  # noqa: BLE001
+        log.debug("Cannot keep the previous identity of '%s': %s", path, exc)
+
+
+def change_log_path(root):
+    return os.environ.get("SANITIZE_LOG") or os.path.join(root, CHANGE_LOG_NAME)
+
+
+def log_change(root, old_path, new_path, tags, artist, title, album, mbid, source):
+    """Append one applied change to the change log (JSON lines), so a run can be reviewed and undone."""
+    def first(key):
+        return str((tags.get(key) or [""])[0])
+    entry = {"date": time.strftime("%Y-%m-%d %H:%M:%S"), "from": old_path, "to": new_path, "source": source,
+             "old": {"artist": first("artist"), "title": first("title"), "album": first("album"),
+                     "mbid": first("musicbrainz_trackid")},
+             "new": {"artist": artist, "title": title, "album": album, "mbid": mbid}}
+    target = change_log_path(root)
+    try:
+        with open(target, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        log.warning("Could not write the change log %s: %s", target, exc)
+
+
 def write_tags(path, artist, title, album, mb_ids=None):
     """Write clean tags. mb_ids: {musicbrainz_trackid, musicbrainz_artistid, musicbrainz_releasegroupid};
-    only the ids that were found are written, an existing id is never blanked."""
+    only the ids that were found are written, an existing id is never blanked. What the file was
+    called before is kept in PREVIOUS_TAG when its artist, title or recording id changes."""
     try:
         audio = mutagen.File(path, easy=True)
         if audio is None:
             log.warning("Unsupported file, cannot tag: '%s'", path)
             return False
+        _remember_previous(path, audio, artist, title, mb_ids)
         audio["title"] = title
         audio["artist"] = artist
         audio["albumartist"] = artist
@@ -574,7 +673,7 @@ def _search_recordings(query, limit=10):
     )
     if data is None:
         return None
-    return data.get("recordings", [])
+    return [rec for rec in data.get("recordings", []) if not _placeholder_recording(rec)]
 
 
 def _first_artist_name(rec):
@@ -823,7 +922,8 @@ def canonical_from_recording(mbid):
     canonical_metadata's result for a recording id that is already known (one
     MusicBrainz lookup, cached): {artist, title, options, mbid, artist_id}.
     None when MusicBrainz has no such recording, {"error": why} when it could
-    not be reached (not cached, so a later file retries).
+    not be reached (not cached, so a later file retries), {"placeholder": True,
+    "mbid", "name"} when the recording is a placeholder, no song.
     """
     if mbid in _recording_cache:
         return _recording_cache[mbid]
@@ -831,7 +931,10 @@ def canonical_from_recording(mbid):
     if data is None:
         return {"error": _last_mb_error or "request failed"}
     result = None
-    if data.get("id"):
+    if data.get("id") and _placeholder_recording(data):
+        result = {"placeholder": True, "mbid": data["id"],
+                  "name": f"{_first_artist_name(data)} - {data.get('title') or ''}"}
+    elif data.get("id"):
         result = {
             "artist": _first_artist_name(data),
             "title": data.get("title") or "",
@@ -872,11 +975,66 @@ def fingerprint_metadata(path, hint_artist="", hint_title=""):
         canon = canonical_from_recording(match["mbid"])
         if canon and canon.get("error"):
             return canon
+        if canon and canon.get("placeholder"):
+            return out  # MusicBrainz's "Various Artists" / "[unknown]": no song, so no match
         if canon is None:  # MusicBrainz no longer has the recording: AcoustID's own names
             canon = {"artist": match["artist"], "title": match["title"], "options": [],
                      "mbid": match["mbid"], "artist_id": match["artist_id"]}
-        out.update(acoustid_id=match["acoustid_id"], score=match["score"], canon=canon)
+        out.update(acoustid_id=match["acoustid_id"], score=match["score"], canon=canon,
+                   artists=match.get("artists") or [match.get("artist", "")], sources=match.get("sources", 0))
     return out
+
+
+def fingerprint_trusted(fp, names):
+    """
+    Whether a fingerprint match may name the file. One of the (artist, title)
+    pairs the file is called by (its file name, its tags) must agree with it
+    (same artist, same song: acoustid.agrees) and none may contradict it (by
+    the match's artist but another song or recording: the studio "Banjo
+    Odyssey" for "Banjo Odyssey (Live at Rockpalast)"). A pair without a title
+    confirms nothing, and neither does the recording id in the file: since
+    v0.13 such ids may themselves come from AcoustID links. AcoustID's links
+    are submitted by its users and some are wrong ("Various Artists" by MYTK
+    for The Dead South's "Banjo Odyssey"), so a match that is not confirmed is
+    reported with the set_track_id.py command that applies it, never applied.
+    """
+    canon = (fp or {}).get("canon") or {}
+    if acoustid is None or not canon.get("mbid"):
+        return False
+    if is_placeholder(canon.get("title")) or is_placeholder(canon.get("artist")):
+        return False
+    match = {"artists": [n for n in list(fp.get("artists") or []) + [canon.get("artist") or ""] if n],
+             "title": canon.get("title") or ""}
+    titled = [(artist, title) for artist, title in names if artist and title]
+    return any(acoustid.agrees(match, a, t) for a, t in titled) and not any(acoustid.contradicts(match, a, t) for a, t in titled)
+
+
+SET_TRACK_ID = os.path.join(os.path.dirname(os.path.abspath(__file__)), "set_track_id.py")
+
+
+def set_track_id_command(path, root, mbid="<recording id>"):
+    """The command that tags a file as a recording by hand, filed under the same root as this run."""
+    return f"python3 {shlex.quote(SET_TRACK_ID)} {shlex.quote(path)} {mbid} --root {shlex.quote(root)} --apply"
+
+
+def report_suggestion(path, root, suggestion, old_artist, old_title, stats, old_mbid=""):
+    """Print a fingerprint match that was not applied, and how to apply it by hand."""
+    rel = os.path.relpath(path, root)
+    said = f"'{suggestion['artist']} - {suggestion['title']}'"
+    print(f"\n  {rel}")
+    if old_mbid and suggestion["mbid"] == old_mbid:
+        print(f"  ⚠️  the recording id in the file is {said}, and AcoustID links the sound to it too, but the "
+              f"file is called '{old_artist} - {old_title}'. That id may have come from AcoustID itself: check the audio.")
+        why = f"its id is {said} ({old_mbid}), not what it is called"
+    else:
+        print(f"  ⚠️  AcoustID says this is {said} (score {suggestion.get('score', 0):.2f}, linked by "
+              f"{suggestion.get('sources', 0)} AcoustID user(s)); the file is '{old_artist} - {old_title}'. "
+              "Not applied: AcoustID's links are sometimes wrong.")
+        why = f"AcoustID says {said} ({suggestion['mbid']}), not applied"
+    print("      Listen to it. To tag it as AcoustID says:")
+    print(f"      {set_track_id_command(path, root, suggestion['mbid'])}")
+    stats["disagreed"] = stats.get("disagreed", 0) + 1
+    stats.setdefault("review", []).append((rel, why))
 
 
 def fingerprint_tags(fp):
@@ -1077,7 +1235,25 @@ def process_track(path, root, structure, apply_changes, auto_yes, stats):
         stats["unreadable"] += 1
         return None
 
+    q_artist, q_title = derive_query(path, tags)
+    tag_artist, tag_title = (tags.get("artist") or [""])[0], (tags.get("title") or [""])[0]
+    if is_placeholder(q_title) or is_placeholder(q_artist):
+        # "MYTK - Various Artists": neither the file name nor the tags name a
+        # real song, only MusicBrainz's placeholder. Nothing here can tell
+        # what the audio is; say so on every run instead of passing it as clean.
+        rel = os.path.relpath(path, root)
+        print(f"\n  {rel}")
+        print(f"  ⚠️  it is called '{q_artist} - {q_title}', a MusicBrainz placeholder, not a song or an artist.")
+        print("      Not touched. Find the recording on musicbrainz.org and run:")
+        print(f"      {set_track_id_command(path, root)}")
+        stats["flagged"] += 1
+        stats.setdefault("review", []).append((rel, f"named after a placeholder: '{q_artist} - {q_title}'"))
+        return None
+
     hits = find_triggers(path, tags)
+    if is_placeholder(tag_title) or is_placeholder(tag_artist):
+        # 'Various Artists' / 'Unknown Artist' in the tags, the song in the file name: fixed by name.
+        hits.append(("placeholder tags", "tags"))
     old_mbid = (tags.get("musicbrainz_trackid") or [""])[0]
     if not old_mbid:
         # Files the app downloaded carry no YouTube junk (it is stripped on
@@ -1093,11 +1269,12 @@ def process_track(path, root, structure, apply_changes, auto_yes, stats):
     for word, source in hits:
         triggered.setdefault(word, source)
 
-    q_artist, q_title = derive_query(path, tags)
     old_artist = (tags.get("artist") or [""])[0]
     old_title = (tags.get("title") or [""])[0]
 
-    # The fingerprint first: what the audio is beats what the file is called.
+    # The fingerprint first, but it only confirms: a match by the artist and of
+    # the song the file is called (or with the id it already has) names the
+    # file; a match that says another song is reported, never applied.
     fp = fingerprint_metadata(path, q_artist, q_title)
     if fp and fp.get("error"):
         print(f"\n  {os.path.relpath(path, root)}")
@@ -1108,18 +1285,44 @@ def process_track(path, root, structure, apply_changes, auto_yes, stats):
             return "mb_down"
         return None
     canon = fp["canon"] if fp else None
+    suggestion = None
+    if canon and not fingerprint_trusted(fp, ((q_artist, q_title), (old_artist, old_title))):
+        suggestion = dict(canon, score=fp.get("score", 0.0), sources=fp.get("sources", 0), acoustid_id=fp.get("acoustid_id", ""))
+        fp = dict(fp, acoustid_id="", canon=None)  # the fingerprint is the file's own, the link is not trusted
+        canon = None
+    elif canon and old_mbid and canon.get("mbid") != old_mbid:
+        # Name and sound agree on a recording other than the id in the file. If that id is the same
+        # song by the same artist (MusicBrainz artist id; a remaster), the file keeps it, with that
+        # recording's names. If it is another song or another artist (a cover an old name lookup
+        # found), it is replaced; the old id stays in the ptm_previous tag.
+        old_rec = canonical_from_recording(old_mbid)
+        if old_rec and old_rec.get("error"):
+            print(f"\n  {os.path.relpath(path, root)}")
+            print(f"  -> skipped, MusicBrainz could not be reached ({old_rec['error']}); rerun later")
+            stats["mb_failed"] += 1
+            stats["mb_failed_run"] = stats.get("mb_failed_run", 0) + 1
+            return "mb_down" if stats["mb_failed_run"] >= MB_MAX_CONSECUTIVE_FAILURES else None
+        if old_rec and not old_rec.get("placeholder") and old_rec.get("artist_id") \
+                and old_rec["artist_id"] == canon.get("artist_id") and acoustid.same_title(old_rec.get("title"), canon.get("title")):
+            canon = old_rec
     identified = bool(canon)
 
     if not identified and old_mbid and set(triggered) == {"no fingerprint"}:
-        # Already tagged and clean by name; the sound matched nothing well
-        # enough to overrule that. Just store the fingerprint.
+        # Already tagged and clean by name; the sound did not confirm another
+        # recording well enough to overrule that. Just store the fingerprint.
         if apply_changes:
             write_tags(path, old_artist, old_title, (tags.get("album") or [""])[0], fingerprint_tags(fp))
-        print(f"  + fingerprint stored, no AcoustID match, existing id kept: {os.path.relpath(path, root)}")
+        if suggestion:
+            report_suggestion(path, root, suggestion, old_artist, old_title, stats, old_mbid)
+            print(f"  + fingerprint stored, existing id kept: {os.path.relpath(path, root)}")
+        else:
+            print(f"  + fingerprint stored, no AcoustID match, existing id kept: {os.path.relpath(path, root)}")
         stats["fingerprinted"] += 1
         return None
 
     if not identified and not q_title:
+        if suggestion:
+            report_suggestion(path, root, suggestion, old_artist, old_title, stats, old_mbid)
         log.warning("Skipping '%s' (could not derive a title)", path)
         stats["skipped"] += 1
         return None
@@ -1138,6 +1341,8 @@ def process_track(path, root, structure, apply_changes, auto_yes, stats):
         print(f"      not the studio track '{q_artist} - {q_title}'. Not retagged; delete it or")
         print("      rate it 1 star in Plex so the app removes it.")
         print("  -> skipped (live recording?)")
+        if suggestion:
+            report_suggestion(path, root, suggestion, old_artist, old_title, stats, old_mbid)
         stats["flagged"] += 1
         return None
 
@@ -1155,6 +1360,11 @@ def process_track(path, root, structure, apply_changes, auto_yes, stats):
             return "mb_down"
         return None
     stats["mb_failed_run"] = 0
+    if suggestion:
+        if canon and canon.get("mbid") == suggestion["mbid"]:
+            fp = dict(fp, acoustid_id=suggestion["acoustid_id"])  # the name found the same recording: confirmed
+        else:
+            report_suggestion(path, root, suggestion, old_artist, old_title, stats, old_mbid)
     mb_ids = {}
     if canon and canon.get("artist") and canon.get("title"):
         artist = canon["artist"]
@@ -1192,7 +1402,10 @@ def process_track(path, root, structure, apply_changes, auto_yes, stats):
         print(f"  = already clean: {os.path.relpath(path, root)}")
         stats["clean"] += 1
         return None
-    mismatch = radical_mismatch(old_artist, old_title, artist, title)
+    # Placeholder tags ("MYTK - Various Artists") say nothing: compare with what the file name says instead.
+    was_artist = q_artist if is_placeholder(old_artist) or not old_artist else old_artist
+    was_title = q_title if is_placeholder(old_title) or not old_title else old_title
+    mismatch = radical_mismatch(was_artist, was_title, artist, title)
     reidentified = identified and mismatch
     mismatch = mismatch and not identified  # the fingerprint knows what the audio is
 
@@ -1215,9 +1428,8 @@ def process_track(path, root, structure, apply_changes, auto_yes, stats):
         print("      the audio may be the WRONG video (e.g. a news clip), not this song.")
         print("      Re-tagging is skipped; verify or delete this file manually.")
     if reidentified:
-        print(f"  \u26A0\uFE0F  NOTE: the audio is '{artist} - {title}' by fingerprint, not what the file was")
-        print(f"      called ('{old_artist} - {old_title}'). Tagged as what it is; if that song was")
-        print("      wanted, delete this file and the app downloads it again.")
+        print(f"  \u26A0\uFE0F  NOTE: the tags said '{old_artist} - {old_title}'; the file name and its fingerprint agree")
+        print(f"      on '{artist} - {title}'. Retagged as that; the old tags are kept in its {PREVIOUS_TAG} tag.")
         stats["reidentified"] += 1
 
     if not apply_changes:
@@ -1237,25 +1449,32 @@ def process_track(path, root, structure, apply_changes, auto_yes, stats):
             stats["skipped"] += 1
             return None
 
-    ok = write_tags(path, artist, title, album, mb_ids)
+    if not write_tags(path, artist, title, album, mb_ids):
+        stats["errors"] += 1
+        print("  -> tag write failed: the file is left where and as it was")
+        return None
+    new_mbid = mb_ids.get("musicbrainz_trackid") or old_mbid
     try:
         moved = move_file(path, new_path, base)
     except FileExistsError:
+        log_change(root, path, path, tags, artist, title, album, new_mbid, src)
         stats["duplicates"] += 1
         print(f"  -> not moved: '{os.path.relpath(new_path, root)}' already exists, this file is a duplicate of it"
               " (dedupe_music.py removes duplicates)")
         return None
     except Exception as exc:
+        log_change(root, path, path, tags, artist, title, album, new_mbid, src)
         log.warning("Failed to move '%s': %s", path, exc)
         stats["errors"] += 1
         return None
 
+    log_change(root, path, moved, tags, artist, title, album, new_mbid, src)
     stats["applied"] += 1
     rel_dst = os.path.relpath(moved, root)
     if os.path.abspath(moved) == os.path.abspath(path):
         print(f"  -> tags cleaned (no move needed): {rel_dst}")
     else:
-        print(f"  -> {'tagged and moved' if ok else 'moved (tag write failed)'} to: {rel_dst}")
+        print(f"  -> tagged and moved to: {rel_dst}")
     return None
 
 
@@ -1292,8 +1511,9 @@ def main():
     print(f"Mode: {mode}")
     print(f"Trigger words: {', '.join(TRIGGER_WORDS)}; a file without a MusicBrainz id is always processed")
     if fingerprinting():
-        print(f"AcoustID: on; files are identified by sound first (matches of {acoustid.MIN_SCORE:.2f} or better), "
-              "by name otherwise; a file without a fingerprint tag is processed")
+        print(f"AcoustID: on; the sound confirms names and ids (matches of {acoustid.MIN_SCORE:.2f} or better); a match "
+              "that names another song is reported with the command to apply it, never applied; a file without a "
+              "fingerprint tag is processed")
     else:
         print("AcoustID: off (set ACOUSTID_KEY and install fpcalc to identify files by sound); names only")
     if not args.apply:
@@ -1307,7 +1527,7 @@ def main():
     files.sort()
 
     stats = {"applied": 0, "preview": 0, "skipped": 0, "flagged": 0, "unreadable": 0, "errors": 0, "mb_failed": 0,
-             "clean": 0, "fingerprinted": 0, "reidentified": 0, "duplicates": 0}
+             "clean": 0, "fingerprinted": 0, "reidentified": 0, "duplicates": 0, "disagreed": 0, "review": []}
     print(f"Scanning {len(files)} audio file(s)...\n")
 
     for path in files:
@@ -1337,9 +1557,12 @@ def main():
     print(f"  Skipped : {stats['skipped']}")
     print(f"  Already clean: {stats['clean']}")
     if stats["fingerprinted"]:
-        print(f"  Fingerprint stored only: {stats['fingerprinted']} (no AcoustID match, existing id kept)")
+        print(f"  Fingerprint stored only: {stats['fingerprinted']} (existing id kept)")
     if stats["reidentified"]:
-        print(f"  Re-identified by sound: {stats['reidentified']} (audio was another song than the name said)")
+        print(f"  Retagged after the file name and sound (the tags said another song): {stats['reidentified']} "
+              f"(the old tags are in the {PREVIOUS_TAG} tag)")
+    if stats["disagreed"]:
+        print(f"  AcoustID disagreed with the name: {stats['disagreed']} file(s); its answer was not applied (listed below)")
     print(f"  Flagged : {stats['flagged']}")
     if stats["duplicates"]:
         print(f"  Duplicates: {stats['duplicates']} file(s) whose clean name is already taken; not moved, run dedupe_music.py")
@@ -1348,6 +1571,12 @@ def main():
         print(f"  Unreadable files: {stats['unreadable']}")
     if stats["mb_failed"]:
         print(f"  MusicBrainz/AcoustID unreachable: {stats['mb_failed']} file(s) not touched, rerun later")
+    if args.apply and stats["applied"]:
+        print(f"  Every change made is listed in {change_log_path(root)}")
+    if stats["review"]:
+        print(f"\nFiles to check by hand ({len(stats['review'])}):")
+        for rel, why in stats["review"]:
+            print(f"  {rel}\n      {why}")
     return 0
 
 
