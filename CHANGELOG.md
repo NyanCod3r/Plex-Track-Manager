@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.15.3](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.15.2...v0.15.3) (2026-12-20)
+
+
+### Bug Fixes
+
+* **app:** skip songs set aside in _quarantine or _review, add --no-lookups to the rectifier ([95f9b49](https://github.com/NyanCod3r/Plex-Track-Manager/commit/95f9b49d72b3a8ab12d350e014300eed7a75aabb))
+
 ## [0.15.2](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.15.1...v0.15.2) (2026-12-20)
 
 
