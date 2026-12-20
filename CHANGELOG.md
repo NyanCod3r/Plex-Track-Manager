@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.15.1](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.15.0...v0.15.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* an MD5 match counts only with the same known length; the folder that holds _quarantine is the music folder ([a132535](https://github.com/NyanCod3r/Plex-Track-Manager/commit/a13253560b07f343b7a2c1415c9bf017251f19a7))
+
 ## [0.15.0](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.14.1...v0.15.0) (2026-12-20)
 
 
