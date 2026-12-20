@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.15.0](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.14.1...v0.15.0) (2026-12-20)
+
+
+### Features
+
+* dedupe_across_albums.py --review moves the other versions of a song to _review ([55adffc](https://github.com/NyanCod3r/Plex-Track-Manager/commit/55adffc4d9342da5d6d00250f7e6570bd12853e1))
+
 ## [0.14.1](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.14.0...v0.14.1) (2026-12-20)
 
 
