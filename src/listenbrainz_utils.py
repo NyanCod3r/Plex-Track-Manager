@@ -37,7 +37,7 @@ logging.getLogger("musicbrainzngs").setLevel(logging.WARNING)
 
 LB_API_BASE = "https://api.listenbrainz.org"
 MB_API_BASE = "https://musicbrainz.org/ws/2"
-MB_USER_AGENT = "plex-track-manager/1.0 (plex-track-manager)"
+MB_USER_AGENT = "plex-track-manager/1.0 (https://github.com/NyanCod3r/Plex-Track-Manager)"
 MAX_TRACKS_PER_ADD = 100
 MB_RATE_LIMIT = 1.0
 MB_SEARCH_LIMIT = 25  # hits per search: the plain album version must be on the page, after demos, edits and promos
