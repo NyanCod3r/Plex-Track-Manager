@@ -2811,13 +2811,28 @@ class TestPlaylistFolderLayout(unittest.TestCase):
             pl + "/Unknown Artist/Single/Unknown Artist - Tronic Rides Again.mp3",
             pl + "/Baseline/Hazchem - Overrider.mp3",
             pl + "/Nicolai Ruskin - Planet Caravan Black Sabbath Banjo.mp3"]))
-        music = "/m"
+        nin = "/m/Nine Inch Nails"  # a playlist of one artist, album folders straight below it
+        self.assertTrue(san.root_is_playlist(nin, [nin + "/Bad Witch/Nine Inch Nails - Shit Mirror.flac",
+                                                   nin + "/The Fragile/Nine Inch Nails - The Wretched.flac",
+                                                   nin + "/Broken (1992)/Nine Inch Nails - Wish.flac"]))
+        mash = "/m/MixMashUP"  # artist folders, a compilation, folders inside folders
+        self.assertTrue(san.root_is_playlist(mash, [
+            mash + "/A Plus D/Best of Bootie 2007/Party Ben - Galvanize the Empire.mp3",
+            mash + "/A Plus D/Best of Bootie 2007/A Plus D - Close To Konichiwa Bitches.mp3",
+            mash + "/A Plus D/Best of Bootie 2007/Go Home Productions - Rapture Riders.mp3",
+            mash + "/Arular/M.I.A./Arular/M.I.A. - Sunshowers.mp3",
+            mash + "/Beastie Boys/Licensed To Ill/Beastie Boys - No Sleep Till Brooklyn.mp3"]))
+        music = "/m"  # every playlist folder holds several artists
         self.assertFalse(san.root_is_playlist(music, [
-            music + "/Metal/Limp Bizkit/Significant Other/Limp Bizkit - Re-Arranged.flac",
-            music + "/Cringe.80/KIX/Blow My Fuse/KIX - Cold Blood.flac",
-            music + "/Stoner.Blues.Rock/Kyuss/Welcome To Sky Valley/Kyuss - Gardenia.flac",
-            music + "/Nine Inch Nails/Nine Inch Nails/The Fragile/Nine Inch Nails - The Wretched.flac"]))
-        self.assertIsNone(san.root_is_playlist(pl, [pl + "/Some Folder/Track 01.mp3"]))
+            f"{music}/{pl}/{artist}/Album/{artist} - Song.flac"
+            for pl, artists in (("Metal", ("Limp Bizkit", "Ratt", "Kyuss")), ("Cringe.80", ("KIX", "A‐ha", "Ratt")),
+                                ("Stoner.Blues.Rock", ("Kyuss", "SLIFT", "The Atomic Bitchwax")),
+                                ("Nine Inch Nails", ("Nine Inch Nails",)))
+            for artist in artists]))
+        self.assertFalse(san.root_is_playlist(music, [music + "/Acid/B1/Filling/B1 - Gonch.mp3"]),
+                         "a music folder with one playlist of one song: the depth tells")
+        self.assertTrue(san.root_is_playlist(pl, [pl + "/Some Folder/Track 01.mp3"]))
+        self.assertIsNone(san.root_is_playlist(pl, []))
 
     def test_loose_file_and_foreign_folder_stay_in_the_playlist(self):
         san = _load_script("sanitize_tracks")
@@ -2898,15 +2913,16 @@ class TestDedupeAcrossAlbums(unittest.TestCase):
 
     def test_same_song_on_two_albums_keeps_the_flac(self):
         mod = _load_script("dedupe_across_albums")
-        groups, uneven = mod.find_copies([self._t("Ratt/Out Of The Cellar/Ratt - Round And Round.flac"),
-                                          self._t("Ratt/Ratt Era/Ratt - Round And Round.mp3", length=265.5, mbid="x")])
+        groups, versions, shared = mod.find_copies([
+            self._t("Ratt/Out Of The Cellar/Ratt - Round And Round.flac"),
+            self._t("Ratt/Ratt Era/Ratt - Round And Round.mp3", length=265.5, mbid="x")])
         self.assertEqual([(proof, len(m)) for proof, m in groups], [("name", 2)])
         self.assertEqual(self._kept(mod, groups[0][1]), "Out Of The Cellar")
-        self.assertEqual(uneven, [])
+        self.assertEqual((versions, shared), ([], []))
 
     def test_identical_sound_whatever_the_names_and_album_beats_single(self):
         mod = _load_script("dedupe_across_albums")
-        groups, _ = mod.find_copies([
+        groups, _, _ = mod.find_copies([
             self._t("MFATGG/Have A Ball/MFATGG - Rocket Man.flac", "MFATGG", "Rocket Man", 195, md5="3ec1"),
             self._t("MFATGG/Single/MFATGG - Rocket Man.flac", "MFATGG", "Rocket Man", 195, md5="3ec1"),
             self._t("MFATGG/Have A Ball/02 Track.flac", "", "Track 02", 195, md5="3ec1")])
@@ -2921,13 +2937,26 @@ class TestDedupeAcrossAlbums(unittest.TestCase):
                             "Sinéad O’Connor", "Mandinka", 226, albumartist="Various Artists")]
         fsol = [self._t("FSOL/Lifeforms/FSOL - Lifeforms.flac", "FSOL", "Lifeforms", 300, mbid="1a3ad95a"),
                 self._t("FSOL/Lifeforms/FSOL - Life Form Ends.flac", "FSOL", "Life Form Ends", 420, mbid="1a3ad95a")]
-        groups, uneven = mod.find_copies(mandinka + fsol)
+        groups, versions, shared = mod.find_copies(mandinka + fsol)
         self.assertEqual(groups, [])
-        self.assertEqual(len(uneven), 2, "both are listed for a listen")
+        self.assertEqual([[t["title"] for t in v] for v in versions], [["Mandinka", "Mandinka"]])
+        self.assertEqual([sorted(t["title"] for t in s) for s in shared], [["Life Form Ends", "Lifeforms"]],
+                         "one id on two songs is a wrong id, not two versions")
+
+    def test_review_keeps_one_version_and_never_a_copy_that_leaves(self):
+        mod = _load_script("dedupe_across_albums")
+        album_a = self._t("S/The Lion And The Cobra/S - Mandinka.flac", "S", "Mandinka", 205, md5="aa")
+        album_b = self._t("S/The Lion And The Cobra (2009)/S - Mandinka.flac", "S", "Mandinka", 205, md5="aa")
+        comp = self._t("S/Make More Noise/S - Mandinka.flac", "S", "Mandinka", 226, albumartist="Various Artists")
+        copies, others = mod.plan(*mod.find_copies([album_a, album_b, comp])[:2], self.ROOT)
+        self.assertEqual([(k["path"], [t["path"] for t, _ in leaving]) for k, leaving in copies],
+                         [(album_a["path"], [album_b["path"]])])
+        self.assertEqual([(k["path"], [t["path"] for t, _ in leaving]) for k, leaving in others],
+                         [(album_a["path"], [comp["path"]])], "the album version stays, the compilation goes to review")
 
     def test_copy_suffix_and_filler_do_not_make_another_song(self):
         mod = _load_script("dedupe_across_albums")
-        groups, _ = mod.find_copies([self._t("A/X/A - Song.flac", "A", "Song", 100),
+        groups, _, _ = mod.find_copies([self._t("A/X/A - Song.flac", "A", "Song", 100),
                                      self._t("A/Y/A - Song (1).flac", "A", "Song (1)", 100.5),
                                      self._t("A/Z/A - Song (Official Video).mp3", "A", "Song (Official Video)", 101)])
         self.assertEqual([len(m) for _, m in groups], [3])
@@ -2945,10 +2974,10 @@ class TestDedupeAcrossAlbums(unittest.TestCase):
     def test_refuses_the_music_folder(self):
         mod = _load_script("dedupe_across_albums")
         with tempfile.TemporaryDirectory() as music:
-            for pl, artist in (("Metal", "Ratt"), ("Cringe.80", "KIX"), ("Punk.Pool.Party", "Rancid")):
-                os.makedirs(os.path.join(music, pl, artist, "Album"))
-                for n in (1, 2):
-                    open(os.path.join(music, pl, artist, "Album", f"{artist} - Song {n}.flac"), "w").close()
+            for pl in ("Metal", "Cringe.80", "Punk.Pool.Party"):
+                for artist in ("Ratt", "KIX", "Rancid"):
+                    os.makedirs(os.path.join(music, pl, artist, "Album"))
+                    open(os.path.join(music, pl, artist, "Album", f"{artist} - Song.flac"), "w").close()
             import io
             with patch.object(sys, "argv", ["dedupe_across_albums.py", "--root", music]), \
                     patch("sys.stderr", new_callable=io.StringIO):

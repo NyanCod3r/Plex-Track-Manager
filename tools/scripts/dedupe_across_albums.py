@@ -13,19 +13,25 @@ Two files are copies of one song when they are equally long (within 3 seconds) a
   - they carry the same MusicBrainz recording id, or
   - artist and title are the same once case, punctuation, a filler such as
     '(Official Video)' and a copy suffix such as ' (1)' are ignored.
-Files with one name or one id but clearly different lengths are listed and never moved:
-a radio edit and the album version, a live and a studio recording, or a wrong id on
-another song are for your ears.
-
 The copy kept is a .flac before an .mp3, then one with a MusicBrainz id, then one on an
 album (not in 'Single', not on a 'Various Artists' compilation), then the shortest path.
-The others are moved, never deleted, to _quarantine/<playlist>/ in the folder that holds
-the playlist folder, under their path in the playlist, and every move is added to
-moves.tsv there: a file goes back by moving it from the 'to' column to the 'from' column.
+With --apply the other copies are moved to _quarantine/<playlist>/.
+
+Files with one artist and title but clearly different lengths are other versions of the
+song (a radio edit and the album version, a live and a studio recording). One of them
+stays in the playlist, chosen the same way; with --review the others are moved to
+_review/<playlist>/, to listen to, rename ('Mandinka (Single Version)') and put back.
+Files that share one MusicBrainz id but are different songs ('Lifeforms' and 'Life Form
+Ends') are only listed: one of them carries a wrong id, which set_track_id.py fixes.
+
+Nothing is deleted. _quarantine and _review sit in the folder that holds the playlist
+folders, keep each file's path in the playlist, and log every move in moves.tsv (columns:
+date, from, to, why, kept): a file goes back by moving it from 'to' to 'from'.
 
 Usage:
-    python3 dedupe_across_albums.py --root "$MUSIC_PATH/Cringe.80"            # dry run
-    python3 dedupe_across_albums.py --root "$MUSIC_PATH/Cringe.80" --apply    # move the extra copies
+    python3 dedupe_across_albums.py --root "$MUSIC_PATH/Cringe.80"                    # dry run
+    python3 dedupe_across_albums.py --root "$MUSIC_PATH/Cringe.80" --apply            # move the extra copies
+    python3 dedupe_across_albums.py --root "$MUSIC_PATH/Cringe.80" --apply --review   # and the other versions
 """
 
 import argparse
@@ -38,14 +44,15 @@ import time
 import mutagen
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import sanitize_tracks as san  # noqa: E402  the sanitizer's name keys, filler words and 'Single' names
+import sanitize_tracks as san  # noqa: E402  the sanitizer's name keys, filler words, 'Single' names and layout check
 
 LENGTH_TOLERANCE = 3.0  # seconds two copies of one recording may differ by (encoder, a second of silence)
 COPY_SUFFIX = re.compile(r"\s*\(\d{1,2}\)$")
 # Folders that hold no playlist music: a sync tool's archive of old versions, NAS thumbnails, a recycle bin.
-SKIP_DIRS = {"_quarantine", ".sync", ".stfolder", ".stversions", "@eaDir", "#recycle"}
+SKIP_DIRS = {"_quarantine", "_review", ".sync", ".stfolder", ".stversions", "@eaDir", "#recycle"}
 PROOF_ORDER = ("md5", "mbid", "name")
 PROOF_TEXT = {"md5": "identical sound", "mbid": "same MusicBrainz id", "name": "same artist and title"}
+VERSION_TEXT = "other version of the song"
 
 
 def read_track(path):
@@ -87,11 +94,13 @@ def song_key(track):
 
 def find_copies(tracks, tolerance=LENGTH_TOLERANCE):
     """
-    Group the tracks that are copies of one song. Returns (groups, uneven):
-      groups  [(proof, [track, ...]), ...]  two or more copies; proof is the strongest
-              link found: 'md5' (identical sound), 'mbid' or 'name'
-      uneven  [[track, ...], ...]  one name or one id on files of clearly different
-              length, which are never treated as copies
+    Sort out the tracks of one playlist. Returns (groups, versions, shared_ids):
+      groups      [(proof, [track, ...]), ...]  copies of one song, two or more; proof is the
+                  strongest link found: 'md5' (identical sound), 'mbid' or 'name'
+      versions    [[track, ...], ...]  one artist and title on files of clearly different
+                  length: other versions of the song, never copies
+      shared_ids  [[track, ...], ...]  one MusicBrainz id on files that are different songs
+                  by name and length: one of them carries a wrong id
     """
     parent = list(range(len(tracks)))
 
@@ -126,17 +135,20 @@ def find_copies(tracks, tolerance=LENGTH_TOLERANCE):
         members_of.setdefault(find(i), []).append(tracks[i])
     groups = [(proof[r], members) for r, members in members_of.items() if len(members) > 1]
 
-    uneven, seen = [], set()
+    versions, shared_ids = [], []
     for (kind, _value), members in buckets.items():
-        paths = frozenset(tracks[i]["path"] for i in members)
-        if kind != "md5" and len({find(i) for i in members}) > 1 and paths not in seen:
-            seen.add(paths)
-            uneven.append(sorted((tracks[i] for i in members), key=lambda t: t["path"]))
-    return groups, uneven
+        if kind == "md5" or len({find(i) for i in members}) < 2:
+            continue
+        found = sorted((tracks[i] for i in members), key=lambda t: t["path"])
+        if kind == "name":
+            versions.append(found)
+        elif len({song_key(t) for t in found}) > 1:
+            shared_ids.append(found)
+    return groups, versions, shared_ids
 
 
 def keep_rank(track, root):
-    """Sort key, lowest first, for the copy that stays."""
+    """Sort key, lowest first, for the copy or version that stays."""
     rel = os.path.relpath(track["path"], root)
     folder = os.path.basename(os.path.dirname(rel)).casefold()
     return (not track["path"].lower().endswith(".flac"),
@@ -147,6 +159,24 @@ def keep_rank(track, root):
             len(rel), rel)
 
 
+def plan(groups, versions, root):
+    """What goes where, as two lists of (keeper, [(track, why), ...]): copies that leave for
+    the quarantine, and other versions that leave for the review folder. The keeper of a
+    song's copies takes part in the choice between its versions; its copies do not."""
+    rank = lambda t: keep_rank(t, root)  # noqa: E731
+    copies, gone = [], set()
+    for proof, members in sorted(groups, key=lambda g: min(t["path"] for t in g[1])):
+        members = sorted(members, key=rank)
+        copies.append((members[0], [(t, PROOF_TEXT[proof]) for t in members[1:]]))
+        gone.update(t["path"] for t in members[1:])
+    others = []
+    for members in versions:
+        left = sorted((t for t in members if t["path"] not in gone), key=rank)
+        if len(left) > 1:
+            others.append((left[0], [(t, VERSION_TEXT) for t in left[1:]]))
+    return copies, others
+
+
 def audio_files(root):
     files = []
     for dirpath, dirnames, filenames in os.walk(root):
@@ -155,14 +185,14 @@ def audio_files(root):
     return sorted(files)
 
 
-def quarantine_root(root):
-    """_quarantine/<playlist> in the folder that holds the playlist folder."""
-    return os.path.join(os.path.dirname(root), "_quarantine", os.path.basename(root))
+def aside_root(root, name):
+    """_quarantine/<playlist> or _review/<playlist> in the folder that holds the playlist folder."""
+    return os.path.join(os.path.dirname(root), name, os.path.basename(root))
 
 
-def move_to_quarantine(path, root, qroot):
-    """Move one file under qroot at its path in the playlist; never overwrites. Returns the new path."""
-    dst = os.path.join(qroot, os.path.relpath(path, root))
+def move_aside(path, root, dest_root):
+    """Move one file under dest_root at its path in the playlist; never overwrites. Returns the new path."""
+    dst = os.path.join(dest_root, os.path.relpath(path, root))
     stem, ext = os.path.splitext(dst)
     n = 2
     while os.path.exists(dst):
@@ -174,10 +204,21 @@ def move_to_quarantine(path, root, qroot):
     return dst
 
 
+def log_move(dest_root, src, dst, why, kept):
+    path = os.path.join(dest_root, "moves.tsv")
+    new = not os.path.exists(path)
+    with open(path, "a", encoding="utf-8") as log:
+        if new:
+            log.write("date\tfrom\tto\twhy\tkept\n")
+        log.write("\t".join((time.strftime("%Y-%m-%d %H:%M:%S"), src, dst, why, kept)) + "\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Keep one copy of each song in a playlist folder.")
     parser.add_argument("--root", required=True, help="ONE playlist folder, e.g. \"$MUSIC_PATH/Cringe.80\"")
     parser.add_argument("--apply", action="store_true", help="Move the extra copies (default: dry run).")
+    parser.add_argument("--review", action="store_true",
+                        help="Also move the other versions of a song (one stays) to _review/<playlist>/.")
     args = parser.parse_args()
     root = os.path.abspath(args.root)
     if not os.path.isdir(root):
@@ -186,9 +227,12 @@ def main():
     if san.root_is_playlist(root, files) is False:
         parser.error(f"{root} holds playlist folders: pass ONE playlist folder, so a song is never "
                      "taken out of one playlist because another playlist has it too")
-    qroot = quarantine_root(root)
+    qroot, rroot = aside_root(root, "_quarantine"), aside_root(root, "_review")
     print(f"Playlist folder: {root}")
-    print(f"Mode: {'APPLY, extra copies go to ' + qroot if args.apply else 'DRY-RUN (nothing is moved)'}")
+    if args.apply:
+        print(f"Mode: APPLY; copies go to {qroot}" + (f", other versions to {rroot}" if args.review else ""))
+    else:
+        print("Mode: DRY-RUN (nothing is moved)")
     print(f"Scanning {len(files)} audio file(s)...\n")
 
     tracks, unreadable = [], []
@@ -198,49 +242,58 @@ def main():
             tracks.append(track)
         else:
             unreadable.append(path)
-    groups, uneven = find_copies(tracks)
-    log_path = os.path.join(qroot, "moves.tsv")
+    groups, versions, shared_ids = find_copies(tracks)
+    copies, others = plan(groups, versions, root)
 
     def show(track):
         return f"{round(track['length']):>4} s  {os.path.relpath(track['path'], root)}"
 
-    moved = errors = 0
-    for proof, members in sorted(groups, key=lambda g: min(t["path"] for t in g[1])):
-        members.sort(key=lambda t: keep_rank(t, root))
-        print(f"SAME SONG ({len(members)}x, {PROOF_TEXT[proof]}): keep {show(members[0])}")
-        for track in members[1:]:
-            if not args.apply:
-                print(f"  [would move] {show(track)}")
-                moved += 1
+    counts = {"moved": 0, "errors": 0}
+
+    def handle(keeper, leaving, dest_root, act, label):
+        for track, why in leaving:
+            if not act:
+                print(f"  [{label}] {show(track)}")
                 continue
             try:
-                dst = move_to_quarantine(track["path"], root, qroot)
+                dst = move_aside(track["path"], root, dest_root)
             except OSError as exc:
                 print(f"  [error] {show(track)}: {exc}")
-                errors += 1
+                counts["errors"] += 1
                 continue
-            new_log = not os.path.exists(log_path)
-            with open(log_path, "a", encoding="utf-8") as log:
-                if new_log:
-                    log.write("date\tfrom\tto\tproof\tkept\n")
-                log.write("\t".join((time.strftime("%Y-%m-%d %H:%M:%S"), track["path"], dst, PROOF_TEXT[proof],
-                                     members[0]["path"])) + "\n")
+            log_move(dest_root, track["path"], dst, why, keeper["path"])
             print(f"  [moved] {show(track)}")
-            moved += 1
+            counts["moved"] += 1
 
-    if uneven:
-        print("\nSAME NAME OR ID, DIFFERENT LENGTH (never moved; listen and decide):")
-        for n, members in enumerate(uneven):
+    for keeper, leaving in copies:
+        print(f"SAME SONG ({len(leaving) + 1}x, {leaving[0][1]}): keep {show(keeper)}")
+        handle(keeper, leaving, qroot, args.apply, "would move")
+
+    if others:
+        print(f"\nOTHER VERSIONS, DIFFERENT LENGTH (one stays; {'moved to ' + rroot if args.apply and args.review else 'with --review the others go to ' + rroot}):")
+        for n, (keeper, leaving) in enumerate(others):
+            if n:
+                print()
+            print(f"  stays    {show(keeper)}")
+            handle(keeper, leaving, rroot, args.apply and args.review, "to review")
+
+    if shared_ids:
+        print("\nONE MUSICBRAINZ ID ON DIFFERENT SONGS (never moved; one has a wrong id, set_track_id.py fixes it):")
+        for n, members in enumerate(shared_ids):
             if n:
                 print()
             for track in members:
-                print(f"  {show(track)}")
+                print(f"  {show(track)}   [{track['mbid']}]")
     for path in unreadable:
         print(f"  [unreadable, not compared] {os.path.relpath(path, root)}")
 
-    print(f"\nSummary: songs with copies {len(groups)}, files {'moved' if args.apply else 'to move'} {moved}, "
-          f"to check by ear {len(uneven)}, unreadable {len(unreadable)}, errors {errors}")
-    return 1 if errors else 0
+    n_copies = sum(len(leaving) for _keeper, leaving in copies)
+    n_others = sum(len(leaving) for _keeper, leaving in others)
+    print(f"\nSummary: songs with copies {len(copies)}, copies to move {n_copies}, "
+          f"songs with other versions {len(others)}, versions to review {n_others}, "
+          f"ids on different songs {len(shared_ids)}, unreadable {len(unreadable)}, "
+          f"moved {counts['moved']}, errors {counts['errors']}")
+    return 1 if counts["errors"] else 0
 
 
 if __name__ == "__main__":

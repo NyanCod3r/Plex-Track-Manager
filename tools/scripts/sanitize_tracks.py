@@ -1171,28 +1171,46 @@ def root_is_playlist(root, files=None):
     Tell, once for the whole run, which layout the folder `root` has:
       True   <root>/<artist>/<album>/<file>              root is one playlist folder
       False  <root>/<playlist>/<artist>/<album>/<file>   root is the music folder
-      None   the file names cannot tell (fewer than 3 'Artist - Title' files in a folder)
-    Below a playlist folder most files sit in the folder of their own artist
-    ('Limp Bizkit/Significant Other/Limp Bizkit - Re-Arranged.flac'); below the music
-    folder the top folder is a playlist, which is almost never the artist. Deciding it
-    once keeps a file lying loose in a playlist folder, or one in a folder that is not
-    its artist ('Baseline/Hazchem - Overrider.mp3'), in that playlist instead of reading
-    its folder as a playlist of its own.
+      None   there is no audio file below it
+    Three signs, the strongest first:
+      1. The music folder's subfolders are playlists, each with songs by many artists:
+         when most of three or more subfolders hold files of three or more artists, it is
+         the music folder (in a real library 33 of the music folder's 34 subfolders do, and
+         at most 3 of any playlist's).
+      2. In a playlist folder most files sit in the folder of their own artist
+         ('Limp Bizkit/Significant Other/Limp Bizkit - Re-Arranged.flac').
+      3. Otherwise the depth decides, for a playlist of album folders ('Nine Inch Nails/
+         Bad Witch/...') or a mixed one: <playlist>/<artist>/<album>/<file> lies four
+         folders deep below the music folder, a playlist's files three or less. A tie
+         counts as the music folder, the layout every script handled before this check.
+    Deciding it once keeps a file lying loose in a playlist folder, or one in a folder that
+    is not its artist ('Baseline/Hazchem - Overrider.mp3'), in that playlist instead of
+    reading its folder as a playlist.
     """
     if files is None:
         files = [os.path.join(d, f) for d, _dirs, names in os.walk(root) for f in names
                  if f.lower().endswith(AUDIO_EXTS)]
-    named = matched = 0
+    artists, depths, named, matched = {}, {}, 0, 0
     for path in files:
         parts = os.path.relpath(path, root).split(os.sep)
-        stem = os.path.splitext(parts[-1])[0]
-        if len(parts) < 2 or parts[0] in (".", "..") or " - " not in stem:
+        if parts[0] in (".", ".."):
             continue
+        depths[len(parts)] = depths.get(len(parts), 0) + 1
+        stem = os.path.splitext(parts[-1])[0]
+        if len(parts) < 2 or " - " not in stem:
+            continue
+        artist = _artist_key(stem.split(" - ", 1)[0])
+        artists.setdefault(parts[0], set()).add(artist)
         named += 1
-        matched += _artist_key(stem.split(" - ", 1)[0]) == _artist_key(parts[0])
-    if named < 3:
+        matched += artist == _artist_key(parts[0])
+    if not depths:
         return None
-    return matched * 2 >= named
+    if len(artists) >= 3 and sum(len(names) >= 3 for names in artists.values()) * 2 >= len(artists):
+        return False
+    if named >= 3 and matched * 2 >= named:
+        return True
+    usual_depth = max(depths, key=lambda d: (depths[d], d))
+    return usual_depth < 4
 
 
 def locate(root, path, artist_names, playlist_root=None):
