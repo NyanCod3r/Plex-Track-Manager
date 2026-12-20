@@ -106,7 +106,11 @@ def main(argv=None):
 
     root = os.path.abspath(args.root) if args.root else ""
     inside = bool(root) and path.startswith(root + os.sep)
-    base, folder_album = san.locate(root, path, (artist, (tags.get("artist") or [""])[0])) if inside else (os.path.dirname(path), "")
+    # Whether root is one playlist folder or the music folder is read from all its files,
+    # so a file lying loose in a playlist, or in a folder that is not its artist, stays in that playlist.
+    base, folder_album = (san.locate(root, path, (artist, (tags.get("artist") or [""])[0]),
+                                     playlist_root=san.root_is_playlist(root))
+                          if inside else (os.path.dirname(path), ""))
     current_album = args.album or (tags.get("album") or [""])[0] or folder_album
     album, album_type = san.choose_album(options, san.normalize_album(current_album) if current_album else "", artist, title)
     chosen = san.canonical_album(album, options) if options else None

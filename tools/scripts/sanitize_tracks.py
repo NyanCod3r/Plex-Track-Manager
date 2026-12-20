@@ -1163,25 +1163,89 @@ def canonical_album(current_album, options):
     return None
 
 
-def locate(root, path, artist_names):
+PLAYLIST_ROOT = None  # set once per run by main() from root_is_playlist(); None = unknown
+
+
+def root_is_playlist(root, files=None):
+    """
+    Tell, once for the whole run, which layout the folder `root` has:
+      True   <root>/<artist>/<album>/<file>              root is one playlist folder
+      False  <root>/<playlist>/<artist>/<album>/<file>   root is the music folder
+      None   the file names cannot tell (fewer than 3 'Artist - Title' files in a folder)
+    Below a playlist folder most files sit in the folder of their own artist
+    ('Limp Bizkit/Significant Other/Limp Bizkit - Re-Arranged.flac'); below the music
+    folder the top folder is a playlist, which is almost never the artist. Deciding it
+    once keeps a file lying loose in a playlist folder, or one in a folder that is not
+    its artist ('Baseline/Hazchem - Overrider.mp3'), in that playlist instead of reading
+    its folder as a playlist of its own.
+    """
+    if files is None:
+        files = [os.path.join(d, f) for d, _dirs, names in os.walk(root) for f in names
+                 if f.lower().endswith(AUDIO_EXTS)]
+    named = matched = 0
+    for path in files:
+        parts = os.path.relpath(path, root).split(os.sep)
+        stem = os.path.splitext(parts[-1])[0]
+        if len(parts) < 2 or parts[0] in (".", "..") or " - " not in stem:
+            continue
+        named += 1
+        matched += _artist_key(stem.split(" - ", 1)[0]) == _artist_key(parts[0])
+    if named < 3:
+        return None
+    return matched * 2 >= named
+
+
+def locate(root, path, artist_names, playlist_root=None):
     """
     Work out where a file sits and return (playlist_base, album_folder).
 
     Two layouts are recognised:
       <root>/<playlist>/<artist>/<album>/<file>   root is the music folder
       <root>/<artist>/<album>/<file>              root is one playlist folder
-    The second is detected when the top-level folder is the track's artist, so
-    `--root /music/Punk.Pool.Party` works as well as `--root /music`.
+    `playlist_root` (else PLAYLIST_ROOT, which main() sets from root_is_playlist())
+    says which one root is, for every file alike, so `--root /music/Punk.Pool.Party`
+    works as well as `--root /music`. When that is unknown, the file's own top folder
+    decides: it is the playlist unless it is the track's artist. A file lying directly
+    in root always has root as its base.
     album_folder is '' when the file is not inside an album folder.
     """
     rel = os.path.relpath(path, root)
     parts = rel.split(os.sep)
     if parts[0] in (".", ".."):
         return os.path.dirname(path), ""
-    wanted = {_folder_key(a) for a in artist_names if a}
-    if len(parts) >= 2 and _folder_key(parts[0]) in wanted:
+    if playlist_root is None:
+        playlist_root = PLAYLIST_ROOT
+    if playlist_root is None:
+        wanted = {_folder_key(a) for a in artist_names if a}
+        playlist_root = len(parts) < 2 or _folder_key(parts[0]) in wanted
+    if playlist_root or len(parts) < 2:
         return root, (parts[-2] if len(parts) >= 3 else "")
     return os.path.join(root, parts[0]), (parts[-2] if len(parts) >= 4 else "")
+
+
+def _existing_spelling(parent, name):
+    """
+    The folder in `parent` that already holds `name` spelled another way ('LORN' for
+    'Lorn', 'D‐operation Drop' with a Unicode hyphen for 'D-operation Drop'), when that
+    spelling is itself a clean name under the naming rules; else `name`. A track joins
+    the folder its artist or album already has instead of starting a second one next
+    to it, which merge_duplicate_folders.py would only merge back. A folder whose name
+    breaks the rules ('Church of the Fallen Reverend') is not joined: the track gets the
+    clean name, and merge_duplicate_folders.py moves the rest of that folder there.
+    """
+    if not name:
+        return name
+    try:
+        if os.path.isdir(os.path.join(parent, name)):
+            return name
+        key = _folder_key(name)
+        for entry in sorted(os.listdir(parent)):
+            if (_folder_key(entry) == key and sanitize_name(entry) == entry
+                    and os.path.isdir(os.path.join(parent, entry))):
+                return entry
+    except OSError:  # parent does not exist (yet): nothing to join
+        pass
+    return name
 
 
 def build_new_path(base, structure, artist, title, album, ext):
@@ -1190,10 +1254,11 @@ def build_new_path(base, structure, artist, title, album, ext):
     filename = f"{artist} - {title}{ext}"
     if structure == "flat":
         return os.path.join(base, filename)
+    artist_dir = _existing_spelling(base, artist)
     if structure == "artist":
-        return os.path.join(base, artist, filename)
+        return os.path.join(base, artist_dir, filename)
     album = sanitize_name(normalize_album(album))  # never "Unknown Album", never no folder (M9)
-    return os.path.join(base, artist, album, filename)
+    return os.path.join(base, artist_dir, _existing_spelling(os.path.join(base, artist_dir), album), filename)
 
 
 def remove_empty_parents(path, stop_at):
@@ -1525,6 +1590,11 @@ def main():
             if fn.lower().endswith(AUDIO_EXTS):
                 files.append(os.path.join(dirpath, fn))
     files.sort()
+    global PLAYLIST_ROOT
+    PLAYLIST_ROOT = root_is_playlist(root, files)
+    print({True: "Layout: one playlist folder (<artist>/<album>/<file> below it)",
+           False: "Layout: the music folder (<playlist>/<artist>/<album>/<file> below it)",
+           None: "Layout: not clear from the file names; each file's top folder decides"}[PLAYLIST_ROOT])
 
     stats = {"applied": 0, "preview": 0, "skipped": 0, "flagged": 0, "unreadable": 0, "errors": 0, "mb_failed": 0,
              "clean": 0, "fingerprinted": 0, "reidentified": 0, "duplicates": 0, "disagreed": 0, "review": []}

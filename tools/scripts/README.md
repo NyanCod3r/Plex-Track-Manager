@@ -35,6 +35,7 @@ docker exec -it plex-track-manager python3 /app/tools/scripts/sanitize_tracks.py
 | Resilio / Syncthing left `*.sync-conflict-*` or `*_ter_conflict__*` copies | `fix_sync_conflicts.py` |
 | Same artist or album exists as two folders (`AC_DC` and `ACDC`) | `merge_duplicate_folders.py` |
 | Same track exists twice under different names | `dedupe_music.py` |
+| Same song in two album folders of one playlist, or a `.flac` next to an `.mp3` | `dedupe_across_albums.py` |
 | A playlist folder contains a copy of itself (`Genre/Genre/...`) | `find_nested_genre_dupes.py` |
 | Empty folders left behind after moving files | `remove_empty_folders.py` |
 | Rate a whole Plex playlist at once (for example 1 star to purge it) | `plex_rate_playlist.py` |
@@ -43,7 +44,7 @@ docker exec -it plex-track-manager python3 /app/tools/scripts/sanitize_tracks.py
 | The same track appears more than once in a ListenBrainz playlist | `dedupe_lb_playlists.py` |
 | Save Plex playlists to the JSON file the app can read | `export_plex_playlists.py` |
 
-Typical cleanup order after a messy import: `fix_sync_conflicts.py`, `fix_track_numbers.py`, `sanitize_tracks.py`, `merge_duplicate_folders.py`, `dedupe_music.py`, `remove_empty_folders.py`.
+Typical cleanup order after a messy import: `fix_sync_conflicts.py`, `fix_track_numbers.py`, `sanitize_tracks.py`, `merge_duplicate_folders.py`, `dedupe_music.py`, `dedupe_across_albums.py`, `remove_empty_folders.py`.
 
 ## Library repair
 
@@ -55,7 +56,7 @@ MusicBrainz's placeholders are never a song: a recording titled or credited "Var
 
 A file is touched when it has no `musicbrainz_trackid` tag (every file the app downloaded before v0.11), has no fingerprint tag yet (with AcoustID on), or when a trigger word (`vevo`, `rhino`, `official video`, a YouTube URL in the tags, ...) is found in its name or in the tags yt-dlp fills (title, artist, album, comment, description, purl); a label called Rhino in the `organization` tag does not count. A file that already carries exactly what the sanitizer would write is reported as `already clean` and left alone, so rerunning the script is cheap. The clean artist, title and album come from MusicBrainz, the database ListenBrainz uses. A title ending in a filler qualifier (`Take Me Into Your Skin - Mix`, `Down Underground - Original Mix`, `(Album Version)`) is looked up as the plain song and renamed to MusicBrainz's title; `Club Mix`, `Radio Edit` and `Remix` are kept as they are. When the album folder is named like the song (`Tycho/Japan/`), a recording with exactly the file's title is still preferred over a variant such as `Japan (instrumental)` on that release. A ripped album's `26 - Out Of Time.flac` is not `Artist - Title`: a one- or two-digit first part is a track number, the artist is taken from the tags, and a file whose artist cannot be determined is skipped rather than filed under a number. Artist names are compared without a leading "The", so a file tagged `Rolling Stones` matches `The Rolling Stones`. A title with qualifiers MusicBrainz does not carry (`Puercos (Pigs) - Spanish Version`, `Highway 49 (feat. Eric Clapton)`) is matched to the plain recording when the hit explains every dropped qualifier, by a credit, filler words, or its own disambiguation; a `Club Mix` or `Radio Edit` never becomes the plain song. An artist tag that is a YouTube channel name (`MUDDYWATERSVEVO`, `Queen Official`) is resolved like the app does: the name without its channel suffix is tried as the artist, then the title alone, accepting the recording whose artist is spelled inside the channel name, so the file ends up as `Muddy Waters - Mannish Boy` with the right id. Files whose original name shares no words with the MusicBrainz match are flagged as possibly wrong audio and skipped. So are files whose old title or filename says the audio is a concert recording (`Live at`, a date, `(Turin, Italy - February 10, 2018)`, `@ Wacken 2019`): they are never given the studio recording's id; delete them or rate them 1 star in Plex.
 
-`--root` can be the music folder (`<root>/<playlist>/<artist>/<album>`) or a single playlist folder (`<root>/<artist>/<album>`); the script tells the two apart by checking whether the top folder is the track's artist. A track that already sits in an album folder, or has an album tag, keeps that album without asking. When it has none, MusicBrainz is consulted: official studio releases only, with live, compilation and other secondary-type releases offered only when nothing else exists. Your answer is remembered for the rest of the run.
+`--root` can be the music folder (`<root>/<playlist>/<artist>/<album>`) or a single playlist folder (`<root>/<artist>/<album>`). The script tells the two apart once per run, from all file names: below a playlist folder most files sit in the folder of their own artist, below the music folder the top folder is a playlist. The run prints which layout it found. A file lying loose in a playlist folder, or in a folder that is not its artist (`Baseline/Hazchem - Overrider.mp3`), stays in that playlist and gets an artist folder there. When the artist or album folder already exists under another spelling that is itself a clean name (`LORN` for `Lorn`, `D‐operation Drop` with a Unicode hyphen), the track joins it instead of starting a second folder next to it; a folder whose name breaks the naming rules (`Church of the Fallen Reverend`) is not joined, and `merge_duplicate_folders.py` moves the rest of it to the clean name. A track that already sits in an album folder, or has an album tag, keeps that album without asking. When it has none, MusicBrainz is consulted: official studio releases only, with live, compilation and other secondary-type releases offered only when nothing else exists. Your answer is remembered for the rest of the run.
 
 When MusicBrainz knows the recording, its recording, artist and release-group ids are written into the tags (`musicbrainz_trackid`, `musicbrainz_artistid`, `musicbrainz_releasegroupid`). The app writes the same tags to every file it downloads and uses them to recognise a track by id instead of by name, so this script is what gives files from other sources (rips, old downloads, hand-copied folders) the same treatment. An album that is a known release is shown as `[verified]` and takes its MusicBrainz spelling, so `Vol. 4 (2009 Remastered Version)` becomes `Vol 4`; `[keep]` means MusicBrainz did not recognise the album and it was left as is. MusicBrainz sheds load with `503 busy` answers even at 1 request per second; the script waits the second it asks for and tries again, up to eight times, which clears nearly all of them. When MusicBrainz still cannot be reached the file is skipped and counted, never retagged from local data, and the run stops after three such files in a row; rerun later.
 
@@ -101,7 +102,7 @@ python3 fix_sync_conflicts.py --dedupe-identical --size-tolerance-mb 0 --apply  
 
 ### merge_duplicate_folders.py
 
-Merges sibling folders that are the same name once case and punctuation are ignored (`AC_DC`, `ACDC`, `Ac/Dc`). The name without `_` or `/` wins; `--keep H4ck1nG,Pool.Side` forces these names to be the kept side, which matters at the music root where a Plex library points at one of the two spellings. Files already present in the kept folder are deleted from the duplicate. Only folders under the same parent are compared, so the same artist under two playlists is never merged.
+Merges sibling folders that are the same name once case and punctuation are ignored (`AC_DC`, `ACDC`, `Ac/Dc`). The kept spelling is the one the app writes: a name the naming rules leave unchanged (`Out Of The Cellar`, not `Out of the Cellar`) and without a copy suffix, then the spelling the files inside are named with (`Lil Deuce Deuce - asdfmovie song.flac` keeps `Lil Deuce Deuce`, not `Lildeucedeuce`), then the folder with the most files; the order the disk lists folders in never decides. `--keep` forces names to be the kept side. Run it on one playlist folder at a time: at the music root it compares the playlist folders themselves, and there the folder a Plex library reads must win, so pass those folder names, which are the libraries' locations and not their titles (the library titled `H4ck1nG` reads `H4cK1nG`): `--keep H4cK1nG,Pool.Side,MixMashUP`. Files already present in the kept folder are deleted from the duplicate. Only folders under the same parent are compared, so the same artist under two playlists is never merged.
 
 ```bash
 python3 merge_duplicate_folders.py --root "$MUSIC_PATH/Punk.Pool.Party"
@@ -116,6 +117,17 @@ Finds tracks in the same folder whose name is the same once case, punctuation an
 ```bash
 python3 dedupe_music.py
 python3 dedupe_music.py --apply
+```
+
+### dedupe_across_albums.py
+
+Keeps one copy of each song in a playlist folder, where `dedupe_music.py` only looks inside one folder: the same song on its album and on a compilation, as the single and on the album, or as a `.flac` next to an `.mp3`. `--root` is one playlist folder and the script refuses the music folder, so a song is never taken out of one playlist because another playlist has it too. Two files are copies of one song when they are equally long (within 3 seconds) and their sound is identical (the MD5 of the decoded audio that every FLAC file stores), or they carry the same MusicBrainz recording id, or artist and title are the same once case, punctuation, a filler such as `(Official Video)` and a copy suffix such as ` (1)` are ignored. Files with one name or one id but clearly different lengths are listed under "check by ear" and never moved: a radio edit next to the album version, a live next to a studio recording, or one wrong id on two songs.
+
+The copy kept is a `.flac` before an `.mp3`, then one with a MusicBrainz id (a `.flac` without one gets it on the next `sanitize_tracks.py` run), then one on an album rather than in `Single/` or on a `Various Artists` compilation, then the shortest path. The others are moved, never deleted, to `_quarantine/<playlist>/` next to the playlist folders, under their path in the playlist; folders emptied by a move are removed. Every move is a line in `_quarantine/<playlist>/moves.tsv` with the columns `date from to proof kept`, so a file goes back by moving it from `to` to `from`.
+
+```bash
+python3 dedupe_across_albums.py --root "$MUSIC_PATH/Cringe.80"            # dry run
+python3 dedupe_across_albums.py --root "$MUSIC_PATH/Cringe.80" --apply    # move the extra copies
 ```
 
 ### find_nested_genre_dupes.py

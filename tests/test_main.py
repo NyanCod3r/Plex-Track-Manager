@@ -2796,3 +2796,162 @@ class TestReviewedIdentityRules(unittest.TestCase):
         self.assertEqual(dedupe.find_placeholders([{"creator": "[dunkelbunt]", "title": "Cinnamon Girl"},
                                                    {"creator": "Nine Inch Nails", "title": "[silence]"},
                                                    {"creator": "MYTK", "title": "Various Artists"}]), [2])
+
+
+class TestPlaylistFolderLayout(unittest.TestCase):
+    """`--root` on one playlist folder: a file lying loose in it, or in a folder that is not its
+    artist, stays in that playlist instead of its folder being read as a playlist."""
+
+    def test_layout_is_read_once_from_the_file_names(self):
+        san = _load_script("sanitize_tracks")
+        pl = "/m/Acid.Techno.Selected"
+        self.assertTrue(san.root_is_playlist(pl, [
+            pl + "/Overrider/It's Not Intelligent/Overrider - Timebomb.mp3",
+            pl + "/Choci/Wots Appening/Choci - Wots Appening.flac",
+            pl + "/Unknown Artist/Single/Unknown Artist - Tronic Rides Again.mp3",
+            pl + "/Baseline/Hazchem - Overrider.mp3",
+            pl + "/Nicolai Ruskin - Planet Caravan Black Sabbath Banjo.mp3"]))
+        music = "/m"
+        self.assertFalse(san.root_is_playlist(music, [
+            music + "/Metal/Limp Bizkit/Significant Other/Limp Bizkit - Re-Arranged.flac",
+            music + "/Cringe.80/KIX/Blow My Fuse/KIX - Cold Blood.flac",
+            music + "/Stoner.Blues.Rock/Kyuss/Welcome To Sky Valley/Kyuss - Gardenia.flac",
+            music + "/Nine Inch Nails/Nine Inch Nails/The Fragile/Nine Inch Nails - The Wretched.flac"]))
+        self.assertIsNone(san.root_is_playlist(pl, [pl + "/Some Folder/Track 01.mp3"]))
+
+    def test_loose_file_and_foreign_folder_stay_in_the_playlist(self):
+        san = _load_script("sanitize_tracks")
+        pl = "/m/Acid.Techno.Selected"
+        self.assertEqual(san.locate(pl, pl + "/Baseline/Hazchem - Overrider.mp3", ("Hazchem",), playlist_root=True),
+                         (pl, ""))
+        loose = pl + "/Nicolai Ruskin - Planet Caravan Black Sabbath Banjo.mp3"
+        self.assertEqual(san.locate(pl, loose, ("Nicolai Ruskin",), playlist_root=True), (pl, ""))
+        self.assertEqual(san.locate(pl, loose, ("Nicolai Ruskin",)), (pl, ""),
+                         "even without a layout a loose file's base is the folder, never the file itself")
+        self.assertEqual(san.build_new_path(pl, "artist_album", "Nicolai Ruskin", "Planet Caravan Black Sabbath Banjo",
+                                            "", ".mp3"),
+                         pl + "/Nicolai Ruskin/Single/Nicolai Ruskin - Planet Caravan Black Sabbath Banjo.mp3")
+
+    def test_music_folder_keeps_each_file_in_its_playlist(self):
+        san = _load_script("sanitize_tracks")
+        nin = "/m/Nine Inch Nails/Nine Inch Nails/The Fragile/Nine Inch Nails - The Wretched.flac"
+        self.assertEqual(san.locate("/m", nin, ("Nine Inch Nails",), playlist_root=False),
+                         ("/m/Nine Inch Nails", "The Fragile"), "a playlist named after an artist stays a playlist")
+        self.assertEqual(san.locate("/m", "/m/Metal/Ratt/Out Of The Cellar/Ratt - Wanted Man.flac", ("Ratt",),
+                                    playlist_root=False), ("/m/Metal", "Out Of The Cellar"))
+
+    def test_a_track_joins_the_folder_its_artist_already_has(self):
+        san = _load_script("sanitize_tracks")
+        with tempfile.TemporaryDirectory() as pl:
+            for rel in ("LORN/Ask The Dust", "D‐operation Drop/Wrong Dosage", "Van Tastik/Church of the Fallen Reverend"):
+                os.makedirs(os.path.join(pl, rel))
+            self.assertEqual(san.build_new_path(pl, "artist_album", "Lorn", "Wrong Place", "Ask the Dust", ".mp3"),
+                             os.path.join(pl, "LORN", "Ask The Dust", "Lorn - Wrong Place.mp3"))
+            self.assertEqual(san.build_new_path(pl, "artist_album", "D-operation Drop", "Lowkey", "Wrong Dosage", ".mp3"),
+                             os.path.join(pl, "D‐operation Drop", "Wrong Dosage", "D-operation Drop - Lowkey.mp3"))
+            self.assertEqual(san.build_new_path(pl, "artist_album", "Van Tastik", "Fire", "Church of the Fallen Reverend",
+                                                ".mp3"),
+                             os.path.join(pl, "Van Tastik", "Church Of The Fallen Reverend", "Van Tastik - Fire.mp3"),
+                             "a folder whose name breaks the naming rules is not joined")
+        self.assertEqual(san.build_new_path("/no/such/folder", "artist_album", "Lorn", "Wrong Place", "B-sides", ".mp3"),
+                         "/no/such/folder/Lorn/B-sides/Lorn - Wrong Place.mp3")
+
+
+class TestMergeKeepsTheSpellingTheAppWrites(unittest.TestCase):
+    def _folder(self, root, rel, *files):
+        path = os.path.join(root, rel)
+        os.makedirs(path, exist_ok=True)
+        for name in files:
+            open(os.path.join(path, name), "w").close()
+        return path
+
+    def _kept(self, merge, a, b, keep=()):
+        firsts = {sorted(pair, key=lambda d: merge.keep_rank(d, keep))[0] for pair in ((a, b), (b, a))}
+        self.assertEqual(len(firsts), 1, "the result must not depend on the order the disk lists folders in")
+        return os.path.basename(firsts.pop())
+
+    def test_kept_spelling(self):
+        merge = _load_script("merge_duplicate_folders")
+        with tempfile.TemporaryDirectory() as pl:
+            squashed = self._folder(pl, "Lildeucedeuce/Youtube Famous", "Lil Deuce Deuce - Other.flac",
+                                    "Lil Deuce Deuce - Third.flac")
+            spaced = self._folder(pl, "Lil Deuce Deuce/Youtube Famous", "Lil Deuce Deuce - Asdfmovie Song.flac")
+            self.assertEqual(self._kept(merge, os.path.dirname(squashed), os.path.dirname(spaced)), "Lil Deuce Deuce")
+            rule = self._folder(pl, "Van Tastik/Church Of The Fallen Reverend", "Van Tastik - Fire.mp3")
+            old = self._folder(pl, "Van Tastik/Church of the Fallen Reverend", "Van Tastik - A.mp3", "Van Tastik - B.mp3")
+            self.assertEqual(self._kept(merge, rule, old), "Church Of The Fallen Reverend")
+            caps = self._folder(pl, "LORN", "LORN - Acid Rain.flac", "LORN - Anvil.flac", "LORN - Sega.flac")
+            low = self._folder(pl, "Lorn", "Lorn - Wrong Place.mp3", "Lorn - XFM Mix.mp3")
+            self.assertEqual(self._kept(merge, caps, low), "LORN")
+            self.assertEqual(self._kept(merge, caps, low, keep={"Lorn"}), "Lorn")
+
+
+class TestDedupeAcrossAlbums(unittest.TestCase):
+    ROOT = "/m/Cringe.80"
+
+    def _t(self, rel, artist="Ratt", title="Round And Round", length=264.0, mbid="", md5="", albumartist=""):
+        return {"path": f"{self.ROOT}/{rel}", "artist": artist, "title": title, "albumartist": albumartist,
+                "mbid": mbid, "length": length, "md5": md5}
+
+    def _kept(self, mod, members):
+        return sorted(members, key=lambda t: mod.keep_rank(t, self.ROOT))[0]["path"].rsplit("/", 2)[-2]
+
+    def test_same_song_on_two_albums_keeps_the_flac(self):
+        mod = _load_script("dedupe_across_albums")
+        groups, uneven = mod.find_copies([self._t("Ratt/Out Of The Cellar/Ratt - Round And Round.flac"),
+                                          self._t("Ratt/Ratt Era/Ratt - Round And Round.mp3", length=265.5, mbid="x")])
+        self.assertEqual([(proof, len(m)) for proof, m in groups], [("name", 2)])
+        self.assertEqual(self._kept(mod, groups[0][1]), "Out Of The Cellar")
+        self.assertEqual(uneven, [])
+
+    def test_identical_sound_whatever_the_names_and_album_beats_single(self):
+        mod = _load_script("dedupe_across_albums")
+        groups, _ = mod.find_copies([
+            self._t("MFATGG/Have A Ball/MFATGG - Rocket Man.flac", "MFATGG", "Rocket Man", 195, md5="3ec1"),
+            self._t("MFATGG/Single/MFATGG - Rocket Man.flac", "MFATGG", "Rocket Man", 195, md5="3ec1"),
+            self._t("MFATGG/Have A Ball/02 Track.flac", "", "Track 02", 195, md5="3ec1")])
+        self.assertEqual([(proof, len(m)) for proof, m in groups], [("md5", 3)])
+        self.assertEqual(self._kept(mod, groups[0][1]), "Have A Ball")
+
+    def test_different_length_is_never_a_copy(self):
+        mod = _load_script("dedupe_across_albums")
+        mandinka = [self._t("Sinéad O’connor/The Lion And The Cobra/Sinéad O’connor - Mandinka.flac",
+                            "Sinéad O’Connor", "Mandinka", 205),
+                    self._t("Sinéad O’connor/Make More Noise/Sinéad O’connor - Mandinka.flac",
+                            "Sinéad O’Connor", "Mandinka", 226, albumartist="Various Artists")]
+        fsol = [self._t("FSOL/Lifeforms/FSOL - Lifeforms.flac", "FSOL", "Lifeforms", 300, mbid="1a3ad95a"),
+                self._t("FSOL/Lifeforms/FSOL - Life Form Ends.flac", "FSOL", "Life Form Ends", 420, mbid="1a3ad95a")]
+        groups, uneven = mod.find_copies(mandinka + fsol)
+        self.assertEqual(groups, [])
+        self.assertEqual(len(uneven), 2, "both are listed for a listen")
+
+    def test_copy_suffix_and_filler_do_not_make_another_song(self):
+        mod = _load_script("dedupe_across_albums")
+        groups, _ = mod.find_copies([self._t("A/X/A - Song.flac", "A", "Song", 100),
+                                     self._t("A/Y/A - Song (1).flac", "A", "Song (1)", 100.5),
+                                     self._t("A/Z/A - Song (Official Video).mp3", "A", "Song (Official Video)", 101)])
+        self.assertEqual([len(m) for _, m in groups], [3])
+
+    def test_keeper_order(self):
+        mod = _load_script("dedupe_across_albums")
+        rank = lambda t: mod.keep_rank(t, self.ROOT)  # noqa: E731
+        flac, mp3 = self._t("R/A/R - S.flac"), self._t("R/B/R - S.mp3", mbid="x")
+        self.assertLess(rank(flac), rank(mp3), "a .flac stays even when only the .mp3 has an id")
+        album, single = self._t("R/A/R - S.flac", mbid="x"), self._t("R/Single/R - S.flac", mbid="x")
+        self.assertLess(rank(album), rank(single))
+        own, comp = self._t("R/A/R - S.flac", mbid="x"), self._t("R/Now 11/R - S.flac", mbid="x", albumartist="Various Artists")
+        self.assertLess(rank(own), rank(comp))
+
+    def test_refuses_the_music_folder(self):
+        mod = _load_script("dedupe_across_albums")
+        with tempfile.TemporaryDirectory() as music:
+            for pl, artist in (("Metal", "Ratt"), ("Cringe.80", "KIX"), ("Punk.Pool.Party", "Rancid")):
+                os.makedirs(os.path.join(music, pl, artist, "Album"))
+                for n in (1, 2):
+                    open(os.path.join(music, pl, artist, "Album", f"{artist} - Song {n}.flac"), "w").close()
+            import io
+            with patch.object(sys, "argv", ["dedupe_across_albums.py", "--root", music]), \
+                    patch("sys.stderr", new_callable=io.StringIO):
+                with self.assertRaises(SystemExit) as stop:
+                    mod.main()
+            self.assertEqual(stop.exception.code, 2)

@@ -13,26 +13,51 @@ Usage:
 import argparse
 import os
 import re
+import sys
 import unicodedata
 import shutil
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from sanitize_tracks import AUDIO_EXTS, sanitize_name  # noqa: E402  the naming rules the app writes folders with
+
+COPY_SUFFIX = re.compile(r"\s*\(\d{1,2}\)$")
 
 
 def norm(name):
     """Normalized identity: lowercase, non-alphanumeric removed, trailing
     OS-style copy suffix like '(1)' or ' (2)' stripped."""
-    name = re.sub(r"\s*\(\d{1,2}\)$", "", name)
+    name = COPY_SUFFIX.sub("", name)
     text = unicodedata.normalize("NFKC", name).casefold()
     return re.sub(r"[\W_]+", "", text) or text.strip()  # letters of any script count
 
 
-def score(name):
-    """Lower = prefer to keep. Prefer the new convention (no '/' or '_', shorter)."""
-    s = len(name)
-    if "_" in name:
-        s += 1000  # old convention turned "/" into "_"
-    if "/" in name:
-        s += 2000  # unsanitized
-    return s
+def files_named_after(folder, name):
+    """(audio files below folder whose name starts with '<name> - ', all audio files below folder)."""
+    prefix, named, total = name + " - ", 0, 0
+    for _dirpath, _dirnames, filenames in os.walk(folder):
+        for fn in filenames:
+            if fn.lower().endswith(AUDIO_EXTS):
+                total += 1
+                named += fn.startswith(prefix)
+    return named, total
+
+
+def keep_rank(folder, keep_names=()):
+    """
+    Sort key, lowest first, for which spelling of one folder is kept:
+      1. a name given with --keep (the folder a Plex library points at);
+      2. a name the naming rules leave as it is, so the spelling the app and the
+         sanitizer write ('Out Of The Cellar', not 'Out of the Cellar'; 'AC DC' or
+         'ACDC', not 'AC_DC'), without a copy suffix such as ' (1)';
+      3. the spelling the files inside are named with ('Lil Deuce Deuce - asdfmovie
+         song.flac' keeps 'Lil Deuce Deuce', not 'Lildeucedeuce');
+      4. the folder with the most files, then the name, so the result never depends
+         on the order the disk happens to list folders in.
+    """
+    name = os.path.basename(folder)
+    named, total = files_named_after(folder, name)
+    return (name not in keep_names, sanitize_name(name) != name, bool(COPY_SUFFIX.search(name)),
+            -named, -total, name)
 
 
 def merge_dir(src, dst, dry_run):
@@ -87,8 +112,8 @@ def main():
                         help="Folder to merge duplicates in. If omitted, you pick a subfolder of $MUSIC_PATH.")
     parser.add_argument("--apply", action="store_true", help="Actually merge (default dry-run).")
     parser.add_argument("--keep", default="", metavar="NAME[,NAME]",
-                        help="Folder names that must be the kept side of a merge, e.g. the names your Plex "
-                             "libraries point at: --keep H4ck1nG,Pool.Side")
+                        help="Folder names that must be the kept side of a merge, e.g. the folders your Plex "
+                             "libraries read (their location, not their title): --keep H4cK1nG,Pool.Side,MixMashUP")
     args = parser.parse_args()
     keep_names = {n.strip() for n in args.keep.split(",") if n.strip()}
 
@@ -124,7 +149,7 @@ def main():
             dirs = [d for d in dirs if os.path.isdir(d)]
             if len(dirs) < 2:
                 continue
-            dirs.sort(key=lambda d: (os.path.basename(d) not in keep_names, score(os.path.basename(d))))
+            dirs.sort(key=lambda d: keep_rank(d, keep_names))
             keep = dirs[0]
             for d in dirs[1:]:
                 print(f"\nMERGE {os.path.relpath(d, root)} -> {os.path.relpath(keep, root)}")
