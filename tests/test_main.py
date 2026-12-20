@@ -987,6 +987,7 @@ class TestMusicBrainzLookupResilience(unittest.TestCase):
         lb._mb_consecutive_failures = 0
         lb._mb_down_until = 0.0
         lb._mb_last_request = 0.0
+        lb._mb_interval = lb.MB_RATE_LIMIT
         lb.reset_mb_stats()
 
     tearDown = setUp
@@ -1034,6 +1035,20 @@ class TestMusicBrainzLookupResilience(unittest.TestCase):
             self.assertIsNone(self.lb._mb_search("q"))
         self.assertEqual(mock_get.call_count, tripped_calls)  # no network while paused
         self.assertGreater(self.lb._mb_down_until, 0)
+
+    @patch("listenbrainz_utils.time.sleep")
+    def test_busy_answers_widen_the_gap_and_hits_narrow_it(self, mock_sleep):
+        with patch.object(self.lb._session, "get", side_effect=[
+            self._resp(503), self._resp(503), self._resp(200, {"recordings": [{"id": "rec-1"}]}),
+        ]):
+            self.assertEqual(self.lb._mb_search("q"), [{"id": "rec-1"}])
+        self.assertEqual(self.lb._mb_interval, 2 * self.lb.MB_RATE_LIMIT, "1 s, doubled twice, halved once")
+        waits = [c.args[0] for c in mock_sleep.call_args_list]
+        self.assertTrue(any(w > 3 * self.lb.MB_RATE_LIMIT for w in waits), "the gap before the third try is 4 s")
+        self.lb._mb_interval = self.lb.MB_MAX_INTERVAL
+        with patch.object(self.lb._session, "get", return_value=self._resp(503)):
+            self.lb._mb_search("q")
+        self.assertEqual(self.lb._mb_interval, self.lb.MB_MAX_INTERVAL, "never wider than the cap")
 
     @staticmethod
     def _rec(mbid, title, artist):
@@ -1202,6 +1217,18 @@ class TestPlaylistSyncRectify(unittest.TestCase):
     def test_no_removal_when_no_file_could_be_read(self):
         import listenbrainz_utils as lb
         lb.plex_load_stats.update(tagged=0, untagged=4, unreachable=4, read=0)
+        try:
+            with patch("listenbrainz_utils._load_plex_playlists", side_effect=lambda *a, **k: [dict(p, items=[dict(i) for i in p["items"]]) for p in self.PLEX]):
+                summary, add, remove, _, _ = self._run(remove_extra=True, music_path="/nowhere")
+        finally:
+            lb.plex_load_stats.update(tagged=0, untagged=0, unreachable=0, read=0)
+        remove.assert_not_called()
+        add.assert_called_once()
+        self.assertEqual(summary["removed"], 0)
+
+    def test_no_removal_when_some_files_could_not_be_read(self):
+        import listenbrainz_utils as lb
+        lb.plex_load_stats.update(tagged=3, untagged=1, unreachable=1, read=3)
         try:
             with patch("listenbrainz_utils._load_plex_playlists", side_effect=lambda *a, **k: [dict(p, items=[dict(i) for i in p["items"]]) for p in self.PLEX]):
                 summary, add, remove, _, _ = self._run(remove_extra=True, music_path="/nowhere")
@@ -1678,6 +1705,17 @@ class TestTagsThroughPlex(unittest.TestCase):
         denied = self._plex(b"", status=403)
         self.assertEqual(lb._read_mbid_via_plex(denied, self._track(key="/library/parts/8/1/file.flac"), cache), ("", False))
         self.assertNotIn("/library/parts/8/1/file.flac|1234", cache)
+
+    def test_an_mp3_through_plex_is_unread_not_without_id(self):
+        """Plex serves an MP3 from its first audio frame, without the ID3 tag that holds the id."""
+        import listenbrainz_utils as lb
+        plex = self._plex(b"\xff\xfb\x94" + b"\x00" * 65533)
+        cache = {}
+        mp3 = self._track(file="/music/Metal/ACDC/Back In Black/ACDC - Hells Bells.mp3",
+                          key="/library/parts/9/1/file.mp3")
+        self.assertEqual(lb._read_mbid_via_plex(plex, mp3, cache), ("", False))
+        self.assertEqual(cache, {}, "not remembered as a file without an id")
+        self.assertEqual(plex._session.get.call_count, 1, "no bigger ranges fetched for it")
 
     def test_load_plex_playlists_falls_back_to_plex_and_persists_cache(self):
         import tempfile

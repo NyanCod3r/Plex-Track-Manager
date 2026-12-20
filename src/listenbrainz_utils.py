@@ -40,11 +40,12 @@ MB_API_BASE = "https://musicbrainz.org/ws/2"
 MB_USER_AGENT = "plex-track-manager/1.0 (https://github.com/NyanCod3r/Plex-Track-Manager)"
 MAX_TRACKS_PER_ADD = 100
 MB_RATE_LIMIT = 1.0
+MB_MAX_INTERVAL = 16.0       # widest gap between requests while MusicBrainz is busy
 MB_SEARCH_LIMIT = 25  # hits per search: the plain album version must be on the page, after demos, edits and promos
-MB_MAX_ATTEMPTS = 6          # tries per search when MusicBrainz answers 503/429 or the network fails
+MB_MAX_ATTEMPTS = 3          # tries per search when MusicBrainz answers 503/429 or the network fails
 MB_MAX_RETRY_WAIT = 10       # seconds; Retry-After is honoured up to this
-MB_TRIP_AFTER = 5            # consecutive failed searches before lookups are paused
-MB_COOL_OFF = 300            # seconds lookups stay paused once tripped
+MB_TRIP_AFTER = 3            # consecutive failed searches before lookups are paused
+MB_COOL_OFF = 1800           # seconds lookups stay paused once tripped
 LISTENS_PER_REQUEST = 100
 
 _mb_cache: dict = {}         # (artist, title) -> mbid, or "" when MusicBrainz has no such recording
@@ -54,6 +55,7 @@ _mb_cache: dict = {}         # (artist, title) -> mbid, or "" when MusicBrainz h
 STUDIO_KEY_PREFIX = "studio\x1e"
 STUDIO_MISS = "-"
 _mb_last_request: float = 0.0
+_mb_interval: float = MB_RATE_LIMIT  # doubles on every busy answer, halves on every hit
 _mb_consecutive_failures = 0
 _mb_down_until: float = 0.0
 mb_stats = {"unreachable": 0}   # lookups skipped this cycle because MusicBrainz could not be reached
@@ -371,14 +373,14 @@ def _mb_search(query: str) -> Optional[list]:
     reached (503 "busy", 429, 5xx, network error) after MB_MAX_ATTEMPTS tries.
     A None must never be cached as a miss. Placeholder recordings are dropped.
     """
-    global _mb_last_request, _mb_consecutive_failures, _mb_down_until
+    global _mb_last_request, _mb_consecutive_failures, _mb_down_until, _mb_interval
     now = time.time()
     if now < _mb_down_until:
         return None
     for attempt in range(MB_MAX_ATTEMPTS):
         elapsed = time.time() - _mb_last_request
-        if elapsed < MB_RATE_LIMIT:
-            time.sleep(MB_RATE_LIMIT - elapsed)
+        if elapsed < _mb_interval:
+            time.sleep(_mb_interval - elapsed)
         wait = min(2 * (attempt + 1), MB_MAX_RETRY_WAIT)
         try:
             resp = _session.get(
@@ -390,9 +392,12 @@ def _mb_search(query: str) -> Optional[list]:
             _mb_last_request = time.time()
             if resp.status_code == 200:
                 _mb_consecutive_failures = 0
+                _mb_interval = max(MB_RATE_LIMIT, _mb_interval / 2)
                 return [rec for rec in (resp.json().get("recordings", []) or []) if not _placeholder_recording(rec)]
             if resp.status_code in (429, 503) or resp.status_code >= 500:
                 # MusicBrainz says how long to wait; its servers shed load with 503s.
+                # Every busy answer also doubles the gap before any next request.
+                _mb_interval = min(_mb_interval * 2, MB_MAX_INTERVAL)
                 try:
                     wait = min(max(int(resp.headers.get("Retry-After", 1)), 1), MB_MAX_RETRY_WAIT) + attempt
                 except ValueError:
@@ -1051,6 +1056,10 @@ def _read_mbid_via_plex(plex, track, cache: dict) -> Tuple[str, bool]:
         if resp.status_code not in (200, 206):
             logging.debug(f"[LB] Plex answered {resp.status_code} for '{part.file}'")
             return "", False
+        if ext == ".mp3" and not resp.content.startswith(b"ID3"):
+            # Plex serves an MP3 without its ID3 tag, so its id cannot be read this way:
+            # not read (and not cached as "no id"); only the file on disk can tell.
+            return "", False
         mbid, complete = _mbid_from_bytes(resp.content, ext)
         if complete or len(resp.content) < size:
             cache[key] = mbid
@@ -1278,9 +1287,15 @@ def sync_playlists_to_lb(plex, plex_json_path: str, lb_token: str, lb_username: 
 
     json_playlists = _load_json_playlists(plex_json_path)
     plex_playlists = _load_plex_playlists(plex, music_path, plex_music_path, tag_cache_file, only)
-    if remove_extra and plex_load_stats["unreachable"] and not plex_load_stats["read"]:
-        logging.error("[LB] Not removing anything from ListenBrainz: not one Plex file could be read, on disk or "
-                      "through Plex, so no id is certain. Adding goes ahead.")
+    if remove_extra and plex_load_stats["unreachable"]:
+        unread = plex_load_stats["unreachable"]
+        logging.error(
+            f"[LB] Not removing anything from ListenBrainz: {unread} Plex file(s) "
+            "could not be read, on disk or through Plex (Plex serves an MP3 without "
+            "its tags), so their ids are unknown and their entries could be removed "
+            "by mistake. Set MUSIC_PATH to the music folder to read the files from "
+            "disk. Adding goes ahead."
+        )
         remove_extra = False
     merged = _merge_playlists(json_playlists, plex_playlists)
     merged = [pl for pl in merged if pl["title"] not in _LB_SYNC_EXCLUDED and not excluded_playlist(pl["title"])

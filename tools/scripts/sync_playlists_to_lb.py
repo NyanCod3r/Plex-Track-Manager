@@ -38,6 +38,8 @@ Environment variables (same as the app):
 
 Without the music mounted here, each file's id tag is read through the Plex
 server: the first 64 KB of the file, one small request per track, once.
+Plex serves an MP3 without its ID3 tag, so an MP3's id is only read on disk;
+when any file cannot be read, nothing is removed from ListenBrainz.
 
 A Plex track whose title or file name says it is a concert recording ("Orion
 (Turin, Italy - February 10, 2018)", "One - Live at Wembley") is put on
