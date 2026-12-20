@@ -2834,6 +2834,27 @@ class TestPlaylistFolderLayout(unittest.TestCase):
         self.assertTrue(san.root_is_playlist(pl, [pl + "/Some Folder/Track 01.mp3"]))
         self.assertIsNone(san.root_is_playlist(pl, []))
 
+    def test_the_folder_that_holds_quarantine_is_the_music_folder(self):
+        san = _load_script("sanitize_tracks")
+        dedupe = _load_script("dedupe_across_albums")
+        with tempfile.TemporaryDirectory() as music:
+            mash = os.path.join(music, "MixMashUP")  # compilations of mash-ups by many artists
+            for comp in ("Best of Bootie 2007", "Best of Bootie 2008", "Various Artists"):
+                for artist in ("Party Ben", "A Plus D", "Go Home Productions"):
+                    os.makedirs(os.path.join(mash, comp, "CD1"), exist_ok=True)
+                    open(os.path.join(mash, comp, "CD1", f"{artist} - Song.mp3"), "w").close()
+            os.makedirs(os.path.join(music, "Nine Inch Nails", "Bad Witch"))  # an artist folder, Lidarr's layout
+            open(os.path.join(music, "Nine Inch Nails", "Bad Witch", "Nine Inch Nails - Shit Mirror.flac"), "w").close()
+            self.assertFalse(san.root_is_playlist(mash), "the files alone make it look like the music folder")
+            os.makedirs(os.path.join(music, "_quarantine"))
+            self.assertTrue(san.root_is_playlist(mash))
+            self.assertFalse(san.root_is_playlist(music))
+            import io
+            with patch.object(sys, "argv", ["dedupe_across_albums.py", "--root", mash]), \
+                    patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(dedupe.main(), 0)
+            self.assertIn("Summary:", out.getvalue())
+
     def test_loose_file_and_foreign_folder_stay_in_the_playlist(self):
         san = _load_script("sanitize_tracks")
         pl = "/m/Acid.Techno.Selected"
@@ -2928,6 +2949,17 @@ class TestDedupeAcrossAlbums(unittest.TestCase):
             self._t("MFATGG/Have A Ball/02 Track.flac", "", "Track 02", 195, md5="3ec1")])
         self.assertEqual([(proof, len(m)) for proof, m in groups], [("md5", 3)])
         self.assertEqual(self._kept(mod, groups[0][1]), "Have A Ball")
+
+    def test_an_md5_counts_only_with_the_same_known_length(self):
+        mod = _load_script("dedupe_across_albums")
+        # FSOL's ISDN and Lifeforms: headers without a length carry one made-up MD5 on different songs.
+        headerless = [self._t(f"FSOL/ISDN/FSOL - {t}.flac", "FSOL", t, 0, md5="9f3c") for t in ("Slider", "Appendage", "Tired")]
+        repaired = [self._t("FSOL/Lifeforms/FSOL - Flak.flac", "FSOL", "Flak", 371, md5="51ab"),
+                    self._t("FSOL/Lifeforms/FSOL - Domain.flac", "FSOL", "Domain", 49, md5="51ab")]
+        unknown = [self._t("FSOL/Lifeforms/FSOL - Cascade.flac", "FSOL", "Cascade", 0),
+                   self._t("FSOL/Best Of/FSOL - Cascade.flac", "FSOL", "Cascade", 342)]
+        self.assertEqual(mod.find_copies(headerless + repaired + unknown), ([], [], []),
+                         "no copies, and a file without a length is no other version")
 
     def test_different_length_is_never_a_copy(self):
         mod = _load_script("dedupe_across_albums")

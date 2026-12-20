@@ -1164,6 +1164,9 @@ def canonical_album(current_album, options):
 
 
 PLAYLIST_ROOT = None  # set once per run by main() from root_is_playlist(); None = unknown
+# Folders that only the music folder holds, next to the playlist folders: the app's quarantine
+# (MUSIC_PATH/_quarantine) and the _quarantine and _review of dedupe_across_albums.py.
+MUSIC_FOLDER_MARKS = ("_quarantine", "_review")
 
 
 def root_is_playlist(root, files=None):
@@ -1172,7 +1175,9 @@ def root_is_playlist(root, files=None):
       True   <root>/<artist>/<album>/<file>              root is one playlist folder
       False  <root>/<playlist>/<artist>/<album>/<file>   root is the music folder
       None   there is no audio file below it
-    Three signs, the strongest first:
+    A folder that holds _quarantine or _review is the music folder, and a folder next to
+    one is a playlist folder, whatever its files look like ('MixMashUP' holds mash-ups in
+    folders of every depth). Only without them do the files tell, three signs, the strongest first:
       1. The music folder's subfolders are playlists, each with songs by many artists:
          when most of three or more subfolders hold files of three or more artists, it is
          the music folder (in a real library 33 of the music folder's 34 subfolders do, and
@@ -1187,6 +1192,11 @@ def root_is_playlist(root, files=None):
     is not its artist ('Baseline/Hazchem - Overrider.mp3'), in that playlist instead of
     reading its folder as a playlist.
     """
+    here = os.path.abspath(root)
+    if any(os.path.isdir(os.path.join(here, mark)) for mark in MUSIC_FOLDER_MARKS):
+        return False
+    if any(os.path.isdir(os.path.join(os.path.dirname(here), mark)) for mark in MUSIC_FOLDER_MARKS):
+        return True
     if files is None:
         files = [os.path.join(d, f) for d, _dirs, names in os.walk(root) for f in names
                  if f.lower().endswith(AUDIO_EXTS)]
@@ -1603,7 +1613,9 @@ def main():
         print("Hint: run with --apply to actually move + retag files.\n")
 
     files = []
-    for dirpath, _dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in os.walk(root):
+        # Files set aside wait there at their path in the playlist; they are not part of it.
+        dirnames[:] = [d for d in dirnames if d not in MUSIC_FOLDER_MARKS]
         for fn in filenames:
             if fn.lower().endswith(AUDIO_EXTS):
                 files.append(os.path.join(dirpath, fn))

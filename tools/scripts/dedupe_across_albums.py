@@ -13,6 +13,9 @@ Two files are copies of one song when they are equally long (within 3 seconds) a
   - they carry the same MusicBrainz recording id, or
   - artist and title are the same once case, punctuation, a filler such as
     '(Official Video)' and a copy suffix such as ' (1)' are ignored.
+The length is always checked, the MD5 too: a FLAC header that lacks the length (Plex shows
+the file at 0:00) can carry the same made-up MD5 on different songs. Such a file is never
+compared, only listed, to be repaired.
 The copy kept is a .flac before an .mp3, then one with a MusicBrainz id, then one on an
 album (not in 'Single', not on a 'Various Artists' compilation), then the shortest path.
 With --apply the other copies are moved to _quarantine/<playlist>/.
@@ -101,6 +104,7 @@ def find_copies(tracks, tolerance=LENGTH_TOLERANCE):
                   length: other versions of the song, never copies
       shared_ids  [[track, ...], ...]  one MusicBrainz id on files that are different songs
                   by name and length: one of them carries a wrong id
+    A track without a length is linked to nothing and is no version of anything.
     """
     parent = list(range(len(tracks)))
 
@@ -121,7 +125,7 @@ def find_copies(tracks, tolerance=LENGTH_TOLERANCE):
         for a, i in enumerate(members):
             for j in members[a + 1:]:
                 li, lj = tracks[i]["length"], tracks[j]["length"]
-                if kind == "md5" or (li and lj and abs(li - lj) <= tolerance):
+                if li and lj and abs(li - lj) <= tolerance:
                     parent[find(i)] = find(j)
                     links.append((kind, i))
 
@@ -137,6 +141,8 @@ def find_copies(tracks, tolerance=LENGTH_TOLERANCE):
 
     versions, shared_ids = [], []
     for (kind, _value), members in buckets.items():
+        if kind == "name":
+            members = [i for i in members if tracks[i]["length"]]
         if kind == "md5" or len({find(i) for i in members}) < 2:
             continue
         found = sorted((tracks[i] for i in members), key=lambda t: t["path"])
@@ -284,6 +290,11 @@ def main():
                 print()
             for track in members:
                 print(f"  {show(track)}   [{track['mbid']}]")
+    no_length = [t for t in tracks if not t["length"]]
+    if no_length:
+        print("\nNO LENGTH IN THE FILE HEADER (never compared or moved; Plex shows them at 0:00 too; repair them):")
+        for track in no_length:
+            print(f"  {os.path.relpath(track['path'], root)}")
     for path in unreadable:
         print(f"  [unreadable, not compared] {os.path.relpath(path, root)}")
 
@@ -291,7 +302,7 @@ def main():
     n_others = sum(len(leaving) for _keeper, leaving in others)
     print(f"\nSummary: songs with copies {len(copies)}, copies to move {n_copies}, "
           f"songs with other versions {len(others)}, versions to review {n_others}, "
-          f"ids on different songs {len(shared_ids)}, unreadable {len(unreadable)}, "
+          f"ids on different songs {len(shared_ids)}, no length {len(no_length)}, unreadable {len(unreadable)}, "
           f"moved {counts['moved']}, errors {counts['errors']}")
     return 1 if counts["errors"] else 0
 
