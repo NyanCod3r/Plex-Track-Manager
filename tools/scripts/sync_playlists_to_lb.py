@@ -21,6 +21,7 @@ Usage:
     python3 sync_playlists_to_lb.py --dry-run        # show what would change
     python3 sync_playlists_to_lb.py                  # add and remove
     python3 sync_playlists_to_lb.py --no-remove      # add only, like the app
+    python3 sync_playlists_to_lb.py --no-lookups     # only the ids in the files
     python3 sync_playlists_to_lb.py --playlist Metal --playlist Doom
     python3 sync_playlists_to_lb.py --verbose
 
@@ -58,6 +59,7 @@ sys.path.insert(0, os.path.join(REPO_ROOT, "src"))
 
 from plexapi.server import PlexServer  # noqa: E402
 
+import listenbrainz_utils  # noqa: E402
 from listenbrainz_utils import sync_playlists_to_lb  # noqa: E402
 from plex_utils import scan_plex_folders  # noqa: E402
 
@@ -72,9 +74,20 @@ def main():
     parser.add_argument("--keep-live", action="store_true",
                         help="Do not delete local live recordings after their studio recording has been put on "
                              "ListenBrainz (by default they are deleted so the app downloads the studio track).")
+    parser.add_argument(
+        "--no-lookups",
+        action="store_true",
+        help="No MusicBrainz name lookups: only the ids in the files count. A track "
+        "without one is handled as when MusicBrainz is down: not added, its "
+        "ListenBrainz entry kept by name.",
+    )
     parser.add_argument("--verbose", action="store_true", help="Debug logging (per-track detail).")
     args = parser.parse_args()
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format="%(levelname)s %(message)s")
+    if args.no_lookups:
+        # The app's own pause for when MusicBrainz is down, made to last the whole run.
+        listenbrainz_utils._mb_down_until = float("inf")
+        logging.info("MusicBrainz name lookups off (--no-lookups): only file ids count")
 
     plex_url = os.environ.get("PLEX_URL", "")
     plex_token = os.environ.get("PLEX_TOKEN", "")
@@ -108,11 +121,13 @@ def main():
         delete_live=not args.keep_live, tag_cache_file=tag_cache,
     )
     prefix = "would: " if args.dry_run else ""
+    mb_note = "not asked" if args.no_lookups else "unreachable"
     print(f"{prefix}created {summary['created']}, updated {summary['updated']}, unchanged {summary['skipped']}, "
           f"tracks added {summary['added']}, removed {summary['removed']}, errors {summary['errors']}"
           + (f", {summary['live_replaced']} live recording(s) replaced by the studio track" if summary.get("live_replaced") else "")
           + (f", {summary['live_deleted']} live file(s) deleted" if summary.get("live_deleted") else "")
-          + (f", {summary['unreachable']} skipped (MusicBrainz unreachable)" if summary.get("unreachable") else ""))
+          + (f", {summary['unreachable']} skipped (MusicBrainz {mb_note})"
+             if summary.get("unreachable") else ""))
     if summary.get("scan_folders") and not args.dry_run:
         scan_plex_folders(plex, summary["scan_folders"], music_path)  # only files deleted from disk need a scan
     return 1 if summary["errors"] else 0

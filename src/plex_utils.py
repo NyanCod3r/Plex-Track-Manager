@@ -475,6 +475,24 @@ def _is_quarantined(quarantine_dir: str, safe_artist: str, safe_track: str) -> b
     return False
 
 
+# Where tools/scripts/dedupe_across_albums.py puts a playlist's extra copies and
+# other versions: MUSIC_PATH/_quarantine/<playlist>/ and MUSIC_PATH/_review/<playlist>/.
+SET_ASIDE_FOLDERS = ("_quarantine", "_review")
+
+
+def _is_set_aside(
+    music_path: str, safe_playlist: str, safe_artist: str, safe_track: str
+) -> bool:
+    """True when a copy of this track was set aside for this playlist. Only the
+    playlist's own folders count, so the song can still be downloaded for another."""
+    for folder in SET_ASIDE_FOLDERS:
+        top = os.path.join(music_path, folder, safe_playlist)
+        for dirpath, _dirnames, _filenames in os.walk(top):
+            if _is_quarantined(dirpath, safe_artist, safe_track):
+                return True
+    return False
+
+
 def _find_under_artist(artist_folder: str, album_folder: str, track_title: str) -> Optional[str]:
     """The file for this title in the expected album folder, else in any other album
     folder of the same artist (same playlist), else None."""
@@ -546,6 +564,15 @@ def ensure_local_files(tracks: list, playlist_name: str, music_path: str):
         if _is_quarantined(quarantine_dir, safe_artist, safe_track):
             logging.debug(f"[{playlist_name}] Skipping previously-quarantined: '{safe_artist} - {safe_track}'")
             download_stats["quarantine_skipped"].append({"playlist": playlist_name, "artist": artist_name, "track": track_name})
+            continue
+        if _is_set_aside(music_path, safe_playlist, safe_artist, safe_track):
+            logging.debug(
+                f"[{playlist_name}] Skipping, a copy is set aside in _quarantine or "
+                f"_review: '{safe_artist} - {safe_track}'"
+            )
+            download_stats["set_aside_skipped"].append(
+                {"playlist": playlist_name, "artist": artist_name, "track": track_name}
+            )
             continue
 
         # 1. By MusicBrainz id: exact, and finds the file wherever it lives under MUSIC_PATH.
@@ -1369,6 +1396,7 @@ download_stats = {
     "deleted_tracks": [],
     "failed_tracks": [],
     "quarantine_skipped": [],
+    "set_aside_skipped": [],
 }
 
 
@@ -1384,6 +1412,7 @@ def reset_stats():
         "deleted_tracks": [],
         "failed_tracks": [],
         "quarantine_skipped": [],
+        "set_aside_skipped": [],
     }
 
 
@@ -1450,6 +1479,16 @@ def print_sync_recap(elapsed: float = None):
         lines.append(f"  \U0001F6AB Not retried, a wrong download of it sits in quarantine ({len(download_stats['quarantine_skipped'])}); "
                      "delete that file from the quarantine folder to try again:")
         for e in download_stats["quarantine_skipped"]:
+            lines.append(f"     - [{e['playlist']}] {e['artist']} - {e['track']}")
+
+    if download_stats["set_aside_skipped"]:
+        set_aside_count = len(download_stats["set_aside_skipped"])
+        lines.append("")
+        lines.append(
+            f"  \U0001F6AB Not downloaded, a copy of it is set aside in the playlist's "
+            f"_quarantine or _review folder ({set_aside_count}):"
+        )
+        for e in download_stats["set_aside_skipped"]:
             lines.append(f"     - [{e['playlist']}] {e['artist']} - {e['track']}")
 
     if download_stats["deleted_tracks"]:

@@ -3016,3 +3016,66 @@ class TestDedupeAcrossAlbums(unittest.TestCase):
                 with self.assertRaises(SystemExit) as stop:
                     mod.main()
             self.assertEqual(stop.exception.code, 2)
+
+
+class TestRectifierNoLookups(unittest.TestCase):
+    """sync_playlists_to_lb.py --no-lookups: only the ids in the files count, MusicBrainz is never asked."""
+
+    def setUp(self):
+        import listenbrainz_utils
+        listenbrainz_utils._mb_down_until = 0.0
+
+    tearDown = setUp
+
+    def _run(self, *flags):
+        import io
+        import listenbrainz_utils
+        script = _load_script("sync_playlists_to_lb")
+        summary = {"created": 0, "updated": 0, "skipped": 0, "added": 0, "removed": 0, "errors": 0}
+        env = {"PLEX_URL": "http://plex.test", "PLEX_TOKEN": "t", "LISTENBRAINZ_TOKEN": "t",
+               "LISTENBRAINZ_USERNAME": "u", "MUSIC_PATH": ""}
+        with patch.dict(os.environ, env), \
+                patch.object(sys, "argv", ["sync_playlists_to_lb.py", "--dry-run", *flags]), \
+                patch.object(script, "PlexServer"), \
+                patch.object(script, "sync_playlists_to_lb", return_value=summary) as sync, \
+                patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(script.main(), 0)
+        self.assertTrue(sync.call_args.kwargs["dry_run"])
+        return listenbrainz_utils
+
+    def test_no_lookups_never_asks_musicbrainz(self):
+        lbu = self._run("--no-lookups")
+        with patch.object(lbu._session, "get", side_effect=AssertionError("MusicBrainz was asked")):
+            self.assertIsNone(lbu._lookup_mbid("Benji303 Test Artist", "No Stopping Test Title"),
+                              "unknown, as when MusicBrainz is down: not cached as a miss")
+
+    def test_without_the_option_lookups_stay_on(self):
+        self.assertEqual(self._run()._mb_down_until, 0.0)
+
+
+class TestSetAsideCopiesAreNotDownloadedAgain(unittest.TestCase):
+    """A copy dedupe_across_albums.py moved to _quarantine/<playlist> or _review/<playlist> is not
+    downloaded again for that playlist, even when ListenBrainz still lists it."""
+
+    def test_a_copy_set_aside_in_the_playlist_blocks_the_download(self):
+        import plex_utils
+        with tempfile.TemporaryDirectory() as music:
+            for rel in ("_quarantine/Ians.coole.vibes/DJ Paul Elstak/Happy Hardcore Top 100/"
+                        "DJ Paul Elstak - Rainbow In The Sky.flac",
+                        "_review/Ians.coole.vibes/André Van Duin/Tijdloos/André Van Duin - Ta‐ta‐ta (2).mp3"):
+                path = os.path.join(music, rel)
+                os.makedirs(os.path.dirname(path))
+                open(path, "w").close()
+            self.assertTrue(plex_utils._is_set_aside(music, "Ians.coole.vibes", "DJ Paul Elstak", "Rainbow In The Sky"))
+            self.assertTrue(plex_utils._is_set_aside(music, "Ians.coole.vibes", "André Van Duin", "Ta‐ta‐ta"))
+            self.assertFalse(plex_utils._is_set_aside(music, "Party.Freak", "DJ Paul Elstak", "Rainbow In The Sky"),
+                             "set aside in one playlist only")
+            self.assertFalse(plex_utils._is_set_aside(music, "Ians.coole.vibes", "DJ Paul Elstak", "Rainbow"))
+            with patch("plex_utils.load_known_artists"), patch("plex_utils.load_mbid_index"), \
+                    patch("plex_utils.createFolder"), patch("plex_utils.download_track") as download:
+                plex_utils.ensure_local_files([{"title": "Rainbow In The Sky", "artist": "DJ Paul Elstak", "album": ""}],
+                                              "Ians.coole.vibes", music)
+                download.assert_not_called()
+                plex_utils.ensure_local_files([{"title": "Rainbow In The Sky", "artist": "DJ Paul Elstak", "album": ""}],
+                                              "Party.Freak", music)
+                download.assert_called_once()
