@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.1](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.14.0...v0.14.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* **scritps:** Correction on deduplication logic ([3ffa032](https://github.com/NyanCod3r/Plex-Track-Manager/commit/3ffa0320115849102917b352d38e370897ed370e))
+
 ## [0.14.0](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.13.4...v0.14.0) (2026-12-19)
 
 
