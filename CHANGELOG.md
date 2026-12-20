@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.15.2](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.15.1...v0.15.2) (2026-12-20)
+
+
+### Bug Fixes
+
+* **listenbrainz:** add the GitHub URL to the MusicBrainz User-Agent ([95b223d](https://github.com/NyanCod3r/Plex-Track-Manager/commit/95b223d20fca0d9c996d9e94437954bddaa4d155))
+
 ## [0.15.1](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.15.0...v0.15.1) (2026-12-20)
 
 
