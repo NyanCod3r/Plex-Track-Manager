@@ -37,17 +37,29 @@ Usage:
     python3 dedupe_across_albums.py --root "$MUSIC_PATH/Cringe.80" --apply --review   # and the other versions
 """
 
+from __future__ import annotations
+
 import argparse
 import os
 import re
 import shutil
 import sys
 import time
+from typing import TYPE_CHECKING
 
 import mutagen
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sanitize_tracks as san  # noqa: E402  the sanitizer's name keys, filler words, 'Single' names and layout check
+
+# Names for type checkers only. With the __future__ import no annotation is evaluated,
+# so the hints need no newer Python than the rest of the script.
+if TYPE_CHECKING:
+    from typing import Any, TypeAlias
+
+    Track: TypeAlias = dict[str, Any]  # one file, as read_track() returns it
+    Group: TypeAlias = tuple[str, list[Track]]  # proof, and the copies of one song
+    Moves: TypeAlias = list[tuple[Track, list[tuple[Track, str]]]]  # keeper, leaving
 
 LENGTH_TOLERANCE = 3.0  # seconds two copies of one recording may differ by (encoder, a second of silence)
 COPY_SUFFIX = re.compile(r"\s*\(\d{1,2}\)$")
@@ -58,19 +70,19 @@ PROOF_TEXT = {"md5": "identical sound", "mbid": "same MusicBrainz id", "name": "
 VERSION_TEXT = "other version of the song"
 
 
-def read_track(path):
+def read_track(path: str) -> Track | None:
     """What the comparison needs from one file, or None when it cannot be read as audio."""
     try:
         audio = mutagen.File(path, easy=True)
-    except Exception:  # noqa: BLE001  a broken file is reported, never compared
+    except (mutagen.MutagenError, OSError):  # a broken file is reported, never compared
         return None
     if audio is None or getattr(audio, "info", None) is None:
         return None
 
-    def first(key):
+    def first(key: str) -> str:
         try:
             return str((audio.get(key) or [""])[0]).strip()
-        except Exception:  # noqa: BLE001
+        except (KeyError, ValueError):  # an undecodable tag, e.g. a non-ASCII UFID
             return ""
 
     stem = COPY_SUFFIX.sub("", os.path.splitext(os.path.basename(path))[0])
@@ -87,7 +99,7 @@ def read_track(path):
     }
 
 
-def song_key(track):
+def song_key(track: Track) -> str:
     """Artist and title as the sanitizer compares them: case, punctuation, a leading 'The',
     a filler qualifier and a copy suffix do not count. '' when either is missing."""
     title = san._folder_key(san.drop_filler_qualifier(COPY_SUFFIX.sub("", track["title"])))
@@ -95,7 +107,9 @@ def song_key(track):
     return f"{artist}\t{title}" if artist and title else ""
 
 
-def find_copies(tracks, tolerance=LENGTH_TOLERANCE):
+def find_copies(
+    tracks: list[Track], tolerance: float = LENGTH_TOLERANCE
+) -> tuple[list[Group], list[list[Track]], list[list[Track]]]:
     """
     Sort out the tracks of one playlist. Returns (groups, versions, shared_ids):
       groups      [(proof, [track, ...]), ...]  copies of one song, two or more; proof is the
@@ -108,7 +122,7 @@ def find_copies(tracks, tolerance=LENGTH_TOLERANCE):
     """
     parent = list(range(len(tracks)))
 
-    def find(i):
+    def find(i: int) -> int:
         while parent[i] != i:
             parent[i] = parent[parent[i]]
             i = parent[i]
@@ -153,7 +167,7 @@ def find_copies(tracks, tolerance=LENGTH_TOLERANCE):
     return groups, versions, shared_ids
 
 
-def keep_rank(track, root):
+def keep_rank(track: Track, root: str) -> tuple[bool, bool, bool, bool, bool, int, str]:
     """Sort key, lowest first, for the copy or version that stays."""
     rel = os.path.relpath(track["path"], root)
     folder = os.path.basename(os.path.dirname(rel)).casefold()
@@ -165,7 +179,9 @@ def keep_rank(track, root):
             len(rel), rel)
 
 
-def plan(groups, versions, root):
+def plan(
+    groups: list[Group], versions: list[list[Track]], root: str
+) -> tuple[Moves, Moves]:
     """What goes where, as two lists of (keeper, [(track, why), ...]): copies that leave for
     the quarantine, and other versions that leave for the review folder. The keeper of a
     song's copies takes part in the choice between its versions; its copies do not."""
@@ -183,7 +199,7 @@ def plan(groups, versions, root):
     return copies, others
 
 
-def audio_files(root):
+def audio_files(root: str) -> list[str]:
     files = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
@@ -191,12 +207,12 @@ def audio_files(root):
     return sorted(files)
 
 
-def aside_root(root, name):
+def aside_root(root: str, name: str) -> str:
     """_quarantine/<playlist> or _review/<playlist> in the folder that holds the playlist folder."""
     return os.path.join(os.path.dirname(root), name, os.path.basename(root))
 
 
-def move_aside(path, root, dest_root):
+def move_aside(path: str, root: str, dest_root: str) -> str:
     """Move one file under dest_root at its path in the playlist; never overwrites. Returns the new path."""
     dst = os.path.join(dest_root, os.path.relpath(path, root))
     stem, ext = os.path.splitext(dst)
@@ -210,7 +226,7 @@ def move_aside(path, root, dest_root):
     return dst
 
 
-def log_move(dest_root, src, dst, why, kept):
+def log_move(dest_root: str, src: str, dst: str, why: str, kept: str) -> None:
     path = os.path.join(dest_root, "moves.tsv")
     new = not os.path.exists(path)
     with open(path, "a", encoding="utf-8") as log:
@@ -219,7 +235,7 @@ def log_move(dest_root, src, dst, why, kept):
         log.write("\t".join((time.strftime("%Y-%m-%d %H:%M:%S"), src, dst, why, kept)) + "\n")
 
 
-def main():
+def main() -> int:
     parser = argparse.ArgumentParser(description="Keep one copy of each song in a playlist folder.")
     parser.add_argument("--root", required=True, help="ONE playlist folder, e.g. \"$MUSIC_PATH/Cringe.80\"")
     parser.add_argument("--apply", action="store_true", help="Move the extra copies (default: dry run).")
@@ -251,12 +267,18 @@ def main():
     groups, versions, shared_ids = find_copies(tracks)
     copies, others = plan(groups, versions, root)
 
-    def show(track):
+    def show(track: Track) -> str:
         return f"{round(track['length']):>4} s  {os.path.relpath(track['path'], root)}"
 
     counts = {"moved": 0, "errors": 0}
 
-    def handle(keeper, leaving, dest_root, act, label):
+    def handle(
+        keeper: Track,
+        leaving: list[tuple[Track, str]],
+        dest_root: str,
+        act: bool,
+        label: str,
+    ) -> None:
         for track, why in leaving:
             if not act:
                 print(f"  [{label}] {show(track)}")
