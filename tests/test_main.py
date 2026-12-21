@@ -3176,8 +3176,18 @@ class TestSetAsideCopiesAreNotDownloadedAgain(unittest.TestCase):
                 download.assert_called_once()
 
 
-class TestConvertWavToFlac(unittest.TestCase):
-    """convert_wav_to_flac.py: the same audio in a .flac, with the tags the app reads, and the WAV set aside."""
+def _ffmpeg_encodes(*names):
+    """True when ffmpeg is installed and has these encoders."""
+    if not shutil.which("ffmpeg"):
+        return False
+    import subprocess
+    listed = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
+    return all(f" {name} " in listed for name in names)
+
+
+class TestConvertAudio(unittest.TestCase):
+    """convert_audio.py: a .wav or lossless .m4a becomes a .flac with the same audio, a lossy .m4a an .mp3;
+    the tags the app reads come along and the source is set aside."""
 
     MBID = "6c608e96-9a43-4cd3-83a9-476172caaf63"
 
@@ -3206,10 +3216,26 @@ class TestConvertWavToFlac(unittest.TestCase):
             audio.save()
         return frames
 
+    def _m4a(self, path, codec, seed=1):
+        """The same noise as an .m4a in this codec (alac, aac), tagged; returns the samples it was made from."""
+        import subprocess
+        from mutagen.mp4 import MP4, MP4Cover
+        wav = path + ".wav"
+        frames = self._wav(wav, seed=seed)
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", wav, "-c:a", codec, path], check=True)
+        os.remove(wav)
+        audio = MP4(path)
+        audio["\xa9nam"], audio["\xa9ART"], audio["\xa9alb"] = ["Karma"], ["Lorn"], ["Weigh Me Down"]
+        audio["trkn"] = [(1, 6)]
+        audio["----:com.apple.iTunes:MusicBrainz Track Id"] = [self.MBID.encode()]
+        audio["covr"] = [MP4Cover(b"\x89PNG cover", imageformat=MP4Cover.FORMAT_PNG)]
+        audio.save()
+        return frames
+
     def _run(self, mod, music, *flags, root=None):
         import io
         with patch.dict(os.environ, {"MUSIC_PATH": music}), \
-                patch.object(sys, "argv", ["convert_wav_to_flac.py", "--root", root or music, *flags]), \
+                patch.object(sys, "argv", ["convert_audio.py", "--root", root or music, *flags]), \
                 patch("sys.stdout", new_callable=io.StringIO) as out:
             code = mod.main()
         return code, out.getvalue()
@@ -3217,8 +3243,12 @@ class TestConvertWavToFlac(unittest.TestCase):
     def _files(self, folder):
         return sorted(os.path.relpath(os.path.join(d, f), folder) for d, _, names in os.walk(folder) for f in names)
 
+    def _decoded(self, path):
+        import subprocess
+        return subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-f", "s16le", "-"], capture_output=True).stdout
+
     def test_dry_run_changes_nothing_and_never_enters_set_aside_folders(self):
-        mod = _load_script("convert_wav_to_flac")
+        mod = _load_script("convert_audio")
         with tempfile.TemporaryDirectory() as music:
             self._wav(os.path.join(music, "Cringe.80", "Santogold", "04 Say Aha.wav"), tagged=True)
             self._wav(os.path.join(music, "_quarantine", "Cringe.80", "Copy.wav"))
@@ -3227,17 +3257,18 @@ class TestConvertWavToFlac(unittest.TestCase):
             before = self._files(music)
             code, out = self._run(mod, music)
             self.assertEqual(code, 0)
-            self.assertIn("Found 1 .wav file(s)", out)
-            self.assertIn("would convert 1, have a .flac next to them 0, carry tags 1 (a MusicBrainz id 1)", out)
+            self.assertIn("Found 1 file(s), 0 MB: 1 .wav, 0 .m4a", out)
+            self.assertIn(f"The sources would go to {music}/_wav_originals", out)
+            self.assertIn("would convert 1 (1 to .flac, 0 to .mp3), have their target next to them 0, other codec 0, "
+                          "carry tags 1 (a MusicBrainz id 1)", out)
             self.assertEqual(self._files(music), before)
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
     def test_same_audio_same_tags_and_the_wav_goes_to_the_music_folder(self):
         import stat
-        import subprocess
         import plex_utils
         from mutagen.flac import FLAC
-        mod = _load_script("convert_wav_to_flac")
+        mod = _load_script("convert_audio")
         with tempfile.TemporaryDirectory() as music:
             tagged = os.path.join(music, "Cringe.80", "Santogold", "Santogold", "04 Say Aha.wav")
             plain = os.path.join(music, "Breaks", "Hustle Athletics - San Francisco.wav")
@@ -3248,7 +3279,7 @@ class TestConvertWavToFlac(unittest.TestCase):
             # One playlist folder: the WAV still leaves it, for the music folder, where no Plex library looks.
             code, out = self._run(mod, music, "--apply", root=os.path.join(music, "Breaks"))
             self.assertEqual(code, 0, out)
-            self.assertIn("converted 1, already converted 0, flac exists 0, not identical 0, failed 0", out)
+            self.assertIn("converted 1, already converted 0, name taken 0, not the same 0, other codec 0, failed 0", out)
             self.assertEqual(self._files(os.path.join(music, "Breaks")), ["Hustle Athletics - San Francisco.flac"])
             self.assertNotIn("title", FLAC(plain[:-4] + ".flac"), "a WAV without tags gets none")
 
@@ -3256,9 +3287,7 @@ class TestConvertWavToFlac(unittest.TestCase):
             self.assertEqual(code, 0, out)
             self.assertIn("converted 1, already converted 0", out)
             flac = tagged[:-4] + ".flac"
-            decoded = subprocess.run(["ffmpeg", "-v", "error", "-i", flac, "-f", "s16le", "-"],
-                                     capture_output=True).stdout
-            self.assertEqual(decoded, frames, "the FLAC decodes to the WAV's samples, bit for bit")
+            self.assertEqual(self._decoded(flac), frames, "the FLAC decodes to the WAV's samples, bit for bit")
             self.assertEqual(stat.S_IMODE(os.stat(flac).st_mode), 0o640)
             audio = FLAC(flac)
             self.assertEqual(audio.tags.as_dict(), {
@@ -3281,25 +3310,79 @@ class TestConvertWavToFlac(unittest.TestCase):
                 tagged, os.path.join(music, "_wav_originals", os.path.relpath(tagged, music)), flac])
 
             code, out = self._run(mod, music, "--apply")
-            self.assertIn("Found 0 .wav file(s)", out, "a second run has nothing left to do")
+            self.assertIn("Found 0 file(s)", out, "a second run has nothing left to do")
 
-    def _fake_encode(self, src, dst):
+    @unittest.skipUnless(_ffmpeg_encodes("alac", "aac", "libmp3lame"), "needs ffmpeg with ALAC, AAC and MP3 encoders")
+    def test_a_lossless_m4a_becomes_a_flac_and_a_lossy_one_an_mp3(self):
+        import mutagen
+        import plex_utils
+        from mutagen.flac import FLAC
+        from mutagen.id3 import ID3
+        mod = _load_script("convert_audio")
+        with tempfile.TemporaryDirectory() as music:
+            lossless = os.path.join(music, "Nine Inch Nails", "Y34RZ3R0R3M1X3D", "01 - Gunshots by Computer.m4a")
+            lossy = os.path.join(music, "Stranger.Synths", "LORN", "Weigh Me Down", "1-1 - Karma.m4a")
+            frames = self._m4a(lossless, "alac")
+            self._m4a(lossy, "aac", seed=2)
+            code, out = self._run(mod, music)
+            self.assertIn("Found 2 file(s), 0 MB: 0 .wav, 2 .m4a", out)
+            self.assertIn("would convert 2 (1 to .flac, 1 to .mp3)", out)
+
+            code, out = self._run(mod, music, "--apply")
+            self.assertEqual(code, 0, out)
+            self.assertIn("converted 2, already converted 0, name taken 0, not the same 0, other codec 0, failed 0", out)
+            flac, mp3 = lossless[:-4] + ".flac", lossy[:-4] + ".mp3"
+            self.assertEqual(self._decoded(flac), frames, "an ALAC file loses nothing on its way to FLAC")
+            tags = {"title": ["Karma"], "artist": ["Lorn"], "album": ["Weigh Me Down"], "musicbrainz_trackid": [self.MBID]}
+            self.assertEqual(FLAC(flac).tags.as_dict(), dict(tags, tracknumber=["1"], tracktotal=["6"]))
+            self.assertEqual([p.data for p in FLAC(flac).pictures], [b"\x89PNG cover"])
+            audio = mutagen.File(mp3, easy=True)
+            self.assertEqual(type(audio).__name__, "EasyMP3")
+            self.assertEqual({key: audio[key] for key in audio.keys()}, dict(tags, tracknumber=["1/6"]))
+            self.assertAlmostEqual(audio.info.length, 0.2, delta=0.15)
+            self.assertEqual([frame.data for frame in ID3(mp3).getall("APIC")], [b"\x89PNG cover"])
+            self.assertEqual((plex_utils._read_file_mbid(flac), plex_utils._read_file_mbid(mp3)), (self.MBID, self.MBID),
+                             "the app reads the id from both")
+            self.assertEqual(self._files(music), [
+                "Nine Inch Nails/Y34RZ3R0R3M1X3D/01 - Gunshots by Computer.flac",
+                "Stranger.Synths/LORN/Weigh Me Down/1-1 - Karma.mp3",
+                "_m4a_originals/Nine Inch Nails/Y34RZ3R0R3M1X3D/01 - Gunshots by Computer.m4a",
+                "_m4a_originals/Stranger.Synths/LORN/Weigh Me Down/1-1 - Karma.m4a",
+                "_m4a_originals/moves.tsv"])
+
+    def test_an_m4a_that_is_neither_alac_nor_aac_is_left_alone(self):
+        mod = _load_script("convert_audio")
+        with tempfile.TemporaryDirectory() as music:
+            path = os.path.join(music, "Dark", "Odd.m4a")
+            os.makedirs(os.path.dirname(path))
+            with open(path, "wb") as fh:
+                fh.write(b"not an MP4 file")
+            code, out = self._run(mod, music)
+            self.assertIn("would convert 0 (0 to .flac, 0 to .mp3), have their target next to them 0, other codec 1", out)
+            with patch.object(mod, "FFMPEG", "ffmpeg"), patch.object(mod, "encode") as encode:
+                code, out = self._run(mod, music, "--apply")
+            encode.assert_not_called()
+            self.assertEqual(code, 0)
+            self.assertIn("[other codec] Dark/Odd.m4a", out)
+            self.assertEqual(self._files(music), ["Dark/Odd.m4a"])
+
+    def _fake_encode(self, src, dst, ext):
         open(dst, "wb").close()
         return ""
 
     def test_audio_flac_cannot_hold_exactly_is_left_alone(self):
-        mod = _load_script("convert_wav_to_flac")
+        mod = _load_script("convert_audio")
         with tempfile.TemporaryDirectory() as music:
             self._wav(os.path.join(music, "Dark", "Float.wav"))
             with patch.object(mod, "FFMPEG", "ffmpeg"), patch.object(mod, "encode", side_effect=self._fake_encode), \
                     patch.object(mod, "audio_md5", side_effect=lambda p: "a" if p.endswith(".wav") else "b"):
                 code, out = self._run(mod, music, "--apply")
             self.assertEqual(code, 0)
-            self.assertIn("[not identical] Dark/Float.wav", out)
+            self.assertIn("[not the same] Dark/Float.wav", out)
             self.assertEqual(self._files(music), ["Dark/Float.wav"], "no .flac, no leftover, the WAV in place")
 
     def test_ffmpeg_failure_changes_nothing_and_says_why(self):
-        mod = _load_script("convert_wav_to_flac")
+        mod = _load_script("convert_audio")
         with tempfile.TemporaryDirectory() as music:
             self._wav(os.path.join(music, "Dark", "Broken.wav"))
             with patch.object(mod, "FFMPEG", "ffmpeg"), \
@@ -3309,8 +3392,8 @@ class TestConvertWavToFlac(unittest.TestCase):
             self.assertIn("[failed] Dark/Broken.wav: Invalid data found when processing input", out)
             self.assertEqual(self._files(music), ["Dark/Broken.wav"])
 
-    def test_a_flac_of_the_same_name_is_never_overwritten(self):
-        mod = _load_script("convert_wav_to_flac")
+    def test_a_file_with_the_targets_name_is_never_overwritten(self):
+        mod = _load_script("convert_audio")
         with tempfile.TemporaryDirectory() as music:
             for name in ("Interrupted.wav", "Other.wav"):
                 self._wav(os.path.join(music, "Dark", name))
@@ -3322,15 +3405,15 @@ class TestConvertWavToFlac(unittest.TestCase):
                 code, out = self._run(mod, music, "--apply")
             encode.assert_not_called()
             self.assertEqual(code, 0)
-            self.assertIn("converted 0, already converted 1, flac exists 1", out)
-            self.assertIn("[flac exists] Dark/Other.wav", out)
+            self.assertIn("converted 0, already converted 1, name taken 1", out)
+            self.assertIn("[name taken] Dark/Other.wav", out)
             self.assertEqual(self._files(music), [
                 "Dark/Interrupted.flac", "Dark/Other.flac", "Dark/Other.wav",
                 "_wav_originals/Dark/Interrupted.wav", "_wav_originals/moves.tsv"])
 
     def test_apply_without_ffmpeg_stops_before_touching_anything(self):
         import io
-        mod = _load_script("convert_wav_to_flac")
+        mod = _load_script("convert_audio")
         with tempfile.TemporaryDirectory() as music:
             self._wav(os.path.join(music, "Dark", "Song.wav"))
             with patch.object(mod, "FFMPEG", ""), patch("sys.stderr", new_callable=io.StringIO) as err:
@@ -3445,3 +3528,58 @@ class TestRecapNamesFailedSteps(unittest.TestCase):
         self.assertNotIn("in Plex", "\n".join(logs.output))
         self.assertEqual(step_failures, [
             (self.STEP_5, "1 playlist(s) not checked, ListenBrainz did not return their tracks: Metal")])
+
+
+class TestIdsAreOnlyWrittenWhereTheyCanBe(unittest.TestCase):
+    """On 20/12/2026 one cycle logged 87 "Could not write the fingerprint id" warnings: 82 WAV files
+    ("not a Frame instance") and 5 M4A files ("not a valid key"), fingerprinted again every cycle."""
+
+    IDENT = {"fingerprint": "AQADtEm", "duration": 215, "error": "", "match": {
+        "mbid": "rec-plain", "title": "Out of Time", "artist": "The Rolling Stones", "artist_id": "rs",
+        "score": 0.97, "acoustid_id": "aid-1", "sources": 40}}
+
+    def setUp(self):
+        import plex_utils
+        plex_utils._sound_refused.clear()
+
+    tearDown = setUp
+
+    def test_a_wav_or_m4a_is_not_fingerprinted_and_said_once(self):
+        import plex_utils
+        with patch.object(plex_utils.acoustid, "identify") as identify, self.assertLogs(level="INFO") as logs:
+            for _ in range(2):
+                for path in ("/music/Breaks/Hustle Athletics - San Francisco.wav", "/music/Stranger.Synths/Karma.M4A"):
+                    self.assertEqual(plex_utils.identify_file_by_sound(path, "Lorn", "Karma"), "")
+        identify.assert_not_called()
+        self.assertEqual(sum("convert_audio.py converts such files" in line for line in logs.output), 2)
+
+    def test_a_dry_run_uses_the_fingerprints_id_and_leaves_the_file_alone(self):
+        import plex_utils
+        with patch.object(plex_utils.acoustid, "identify", return_value=self.IDENT), \
+                patch.object(plex_utils.mutagen, "File") as open_file, \
+                patch.object(plex_utils, "register_file_mbid") as register:
+            found = plex_utils.identify_file_by_sound("/m/x.flac", "Rolling Stones", "Out Of Time", write=False)
+        self.assertEqual(found, "rec-plain")
+        open_file.assert_not_called()
+        register.assert_not_called()
+
+    def test_the_rectifiers_dry_run_asks_for_no_tag_writes(self):
+        import listenbrainz_utils as lb
+        with patch("listenbrainz_utils._load_plex_playlists", return_value=[]) as load, \
+                patch("listenbrainz_utils._load_json_playlists", return_value=[]):
+            lb.sync_playlists_to_lb(MagicMock(), "", "tok", "user", dry_run=True)
+            self.assertIs(load.call_args.kwargs["write_ids"], False)
+            lb.sync_playlists_to_lb(MagicMock(), "", "tok", "user")
+            self.assertIs(load.call_args.kwargs["write_ids"], True)
+
+    def test_a_playlist_plex_cannot_list_is_named_in_the_log(self):
+        import listenbrainz_utils as lb
+        broken, fine = MagicMock(title="Cinematic.Orchestra"), MagicMock(title="Metal")
+        broken.items.side_effect = Exception("(500) internal_server_error; http://plex/playlists/27513/items")
+        fine.items.return_value = []
+        plex = MagicMock()
+        plex.playlists.return_value = [broken, fine]
+        with self.assertLogs(level="WARNING") as logs:
+            lb._load_plex_playlists(plex, "/music", "")
+        self.assertIn("Plex could not list the playlist 'Cinematic.Orchestra', so it is not synced", "\n".join(logs.output))
+        fine.items.assert_called_once()

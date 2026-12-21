@@ -10,3 +10,4 @@ VERSION
 *.bak
 *.log
 *.code-workspace
+*_logs.txt

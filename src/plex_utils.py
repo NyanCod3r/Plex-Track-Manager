@@ -389,7 +389,7 @@ def _fingerprint_check(filepath: str, artist_name: str, track_name: str, mb_ids:
 _sound_refused: set = set()  # files whose fingerprint named another song than their name: not asked again this run
 
 
-def identify_file_by_sound(path: str, artist: str = "", title: str = "") -> str:
+def identify_file_by_sound(path: str, artist: str = "", title: str = "", write: bool = True) -> str:
     """
     Give a file that has no recording id one by its fingerprint, when the
     fingerprint confirms the file's artist and title (acoustid.agrees). The
@@ -398,8 +398,16 @@ def identify_file_by_sound(path: str, artist: str = "", title: str = "") -> str:
     off, unreachable, not sure enough (acoustid.MIN_SCORE), or names another
     song: AcoustID's links are user-submitted and some are wrong, so a
     disagreement leaves the file to the name lookup instead.
+    Only a .flac or .mp3 is asked about: the id cannot be stored in another
+    format, so such a file would be fingerprinted again every cycle.
+    write=False (a dry run) returns the id and leaves the file as it is.
     """
     if path in _sound_refused:
+        return ""
+    if not path.lower().endswith(AUDIO_EXTS):
+        _sound_refused.add(path)
+        logging.info(f"\U0001F3B5 [MBID] '{os.path.basename(path)}': not a .flac or .mp3, so no id can be stored in it "
+                     "and it is looked up by name; tools/scripts/convert_audio.py converts such files")
         return ""
     ident = acoustid.identify(path, artist, title)
     match = (ident or {}).get("match")
@@ -410,6 +418,8 @@ def identify_file_by_sound(path: str, artist: str = "", title: str = "") -> str:
         logging.info(f"\U0001F3B5 [MBID] '{os.path.basename(path)}': AcoustID says '{match['artist']} - {match['title']}', "
                      f"the file is '{artist} - {title}': not trusted, no id written")
         return ""
+    if not write:
+        return match["mbid"]
     try:
         audio = mutagen.File(path, easy=True)
         if audio is None:
