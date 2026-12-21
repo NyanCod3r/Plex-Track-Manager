@@ -48,8 +48,12 @@ from listenbrainz_utils import (
     generate_lb_release_radar,
 )
 
+<<<<<<< HEAD
 VERSION = "0.15.3" # x-release-please-version
 STEP_LB_TO_PLEX = "ListenBrainz playlists \u2192 Plex downloads"  # step 5, as the header and the recap name it
+=======
+VERSION = "0.15.4" # x-release-please-version
+>>>>>>> e49d91ebab2bcf6a9135d9d8c843888df229e5ce
 
 log_level = (os.environ.get("LOG_LEVEL") or "INFO").upper()
 if log_level not in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):

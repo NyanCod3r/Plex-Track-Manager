@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.15.4](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.15.3...v0.15.4) (2026-12-20)
+
+
+### Bug Fixes
+
+* **listenbrainz:** slow down while MusicBrainz is busy, and never trust MP3 ids read through Plex ([f3cc96b](https://github.com/NyanCod3r/Plex-Track-Manager/commit/f3cc96b1b99b90e9150cd7c4d9a33bcc16bcb0bd))
+
 ## [0.15.3](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.15.2...v0.15.3) (2026-12-20)
 
 
