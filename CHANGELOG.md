@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.15.5](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.15.4...v0.15.5) (2026-12-21)
+
+
+### Bug Fixes
+
+* **app:** remove the merge conflict markers from main.py ([45427c2](https://github.com/NyanCod3r/Plex-Track-Manager/commit/45427c2e1510ac9a8682fb7e92e106e8df204c4c))
+* **listenbrainz:** ask again when an answer is not JSON, name failed steps in the recap, skip excluded playlists before reading them, add a WAV to FLAC converter ([e7ee27b](https://github.com/NyanCod3r/Plex-Track-Manager/commit/e7ee27b07f9b2ad4f3a327c4dc6f11964812af9e))
+* **listenbrainz:** ask again when an answer is not JSON, name failed steps in the recap, skip excluded playlists before reading them, add a WAV to FLAC converter ([171a563](https://github.com/NyanCod3r/Plex-Track-Manager/commit/171a563b9c763b9e6865998a2b429652391b7d90))
+
 ## [0.15.4](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.15.3...v0.15.4) (2026-12-20)
 
 
