@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.16.0](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.15.5...v0.16.0) (2026-12-21)
+
+
+### Features
+
+* **scripts:** convert_audio.py also turns M4A into FLAC or MP3; files that cannot take an id are no longer fingerprinted; the re-sync dry run writes no tags ([a42cb28](https://github.com/NyanCod3r/Plex-Track-Manager/commit/a42cb281902e6003ab3a8600b0ecbf5c82602b0c))
+
 ## [0.15.5](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.15.4...v0.15.5) (2026-12-21)
 
 
