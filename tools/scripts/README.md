@@ -33,6 +33,7 @@ docker exec -it plex-track-manager python3 /app/tools/scripts/sanitize_tracks.py
 | Files filed under a track number (`<playlist>/04/...`) by a sanitizer run before 2026-12-13 | `repair_numbered_tracks.py` |
 | Files named `1-07 Artist - Title` or `08-artist_slug-title` | `fix_track_numbers.py` |
 | Resilio / Syncthing left `*.sync-conflict-*` or `*_ter_conflict__*` copies | `fix_sync_conflicts.py` |
+| `.wav` files: the app cannot tag or index them and warns about them every cycle | `convert_wav_to_flac.py` |
 | Same artist or album exists as two folders (`AC_DC` and `ACDC`) | `merge_duplicate_folders.py` |
 | Same track exists twice under different names | `dedupe_music.py` |
 | Same song in two album folders of one playlist, or a `.flac` next to an `.mp3` | `dedupe_across_albums.py` |
@@ -44,7 +45,7 @@ docker exec -it plex-track-manager python3 /app/tools/scripts/sanitize_tracks.py
 | The same track appears more than once in a ListenBrainz playlist | `dedupe_lb_playlists.py` |
 | Save Plex playlists to the JSON file the app can read | `export_plex_playlists.py` |
 
-Typical cleanup order after a messy import: `fix_sync_conflicts.py`, `fix_track_numbers.py`, `sanitize_tracks.py`, `merge_duplicate_folders.py`, `dedupe_music.py`, `dedupe_across_albums.py`, `remove_empty_folders.py`.
+Typical cleanup order after a messy import: `fix_sync_conflicts.py`, `convert_wav_to_flac.py`, `fix_track_numbers.py`, `sanitize_tracks.py`, `merge_duplicate_folders.py`, `dedupe_music.py`, `dedupe_across_albums.py`, `remove_empty_folders.py`.
 
 ## Library repair
 
@@ -99,6 +100,32 @@ python3 fix_sync_conflicts.py --resolve-duplicates --apply            # flac bea
 python3 fix_sync_conflicts.py --dedupe-identical --apply              # drop byte-identical or near-identical copies
 python3 fix_sync_conflicts.py --dedupe-identical --size-tolerance-mb 0 --apply   # exact matches only
 ```
+
+### convert_wav_to_flac.py
+
+Converts every `.wav` under `--root` to a `.flac` with the same audio. The app and the other scripts handle `.flac` and `.mp3` only: a `.wav` is not in the id index, `sanitize_tracks.py` skips it, and the app cannot write a recording id to it, so every cycle fingerprints it again and logs `Could not write the fingerprint id ... not a Frame instance`.
+
+Each file is encoded with ffmpeg to a temporary file in the same folder. Then the WAV and the new file are both decoded and their audio is compared; only an identical result replaces anything. A WAV with 32-bit or floating point samples, which FLAC cannot hold exactly, is left as it is and listed. A WAV with an ID3 tag gets its title, artist, album, track number, MusicBrainz ids and cover written to the FLAC under the tag names the app reads; a WAV without one keeps the tags ffmpeg reads from it. The `.flac` takes the WAV's name, permissions and owner.
+
+Nothing is deleted. The WAV is moved to `_wav_originals/` in the music folder, at the path it had, and `_wav_originals/moves.tsv` lists every move with the columns `date from to replaced by`, so a file goes back by moving it from `to` to `from` and deleting the `.flac`. Delete the folder once Plex plays the new files. A `.wav` that already has a `.flac` of the same name next to it is not encoded again: when both hold the same audio (an earlier run was interrupted) the WAV is moved aside, otherwise both stay and are listed. `_quarantine`, `_review` and every other folder starting with `_` or `.` are never entered.
+
+It needs `ffmpeg` and `mutagen`; the app's container has both, and `MUSIC_PATH` is set there. A NAS shell often has no usable `ffmpeg`, so feed the script to the container from that shell; nothing is installed on the NAS or copied into the container:
+
+```bash
+docker exec -i <container> python3 - < convert_wav_to_flac.py
+docker exec -i <container> python3 - --root /music/Breaks --apply < convert_wav_to_flac.py
+```
+
+Elsewhere, keep `MUSIC_PATH` set when `--root` is one playlist folder: `_wav_originals/` must sit in the music folder, outside the Plex libraries, or Plex keeps listing the WAV files.
+
+```bash
+python3 convert_wav_to_flac.py                                       # dry run: counts per folder
+python3 convert_wav_to_flac.py --list                                # dry run: every file
+python3 convert_wav_to_flac.py --root "$MUSIC_PATH/Breaks" --apply   # one folder first
+python3 convert_wav_to_flac.py --apply                               # everything
+```
+
+Afterwards scan the libraries in Plex and empty its trash, so Plex lists the `.flac` files. Convert one folder first and look at it in Plex before running the rest: the track must still be in its playlist, play, and show the rating it had.
 
 ### merge_duplicate_folders.py
 
@@ -217,7 +244,7 @@ Run `--dry-run` first: a track you removed from ListenBrainz by hand but still h
 
 Two safeguards for libraries that are not sanitized yet. A Plex track that cannot be identified, typically because a YouTube uploader is stored as its artist (`HRco045 - Joey Risdon - The Show Never Ends`), is never added, and a ListenBrainz entry whose words all appear in such a track is kept rather than removed. The summary counts these tracks; run `sanitize_tracks.py` on them and sync again.
 
-It runs from any machine that reaches the Plex server. With the music available locally (`MUSIC_PATH`, and `PLEX_MUSIC_PATH` for the path Plex sees) the ids are read from the files directly. Otherwise they are read through Plex: the script downloads the first 64 KB of each file from the server, where FLAC tags live, and remembers the answer in `PLEX_TAG_CACHE` (default `~/.cache/plex-track-manager/plex_tags.json`), so a library of a few thousand tracks takes a few minutes the first time and seconds after that. Plex serves an MP3 without its ID3 tag, so through Plex an MP3's id cannot be read: it counts as unread, not as a file without an id. Deleting live files goes through Plex as well. When any file could not be read the script refuses to remove anything, since that file's ListenBrainz entry could go by mistake; adding goes ahead. Run it where the music is mounted to read every file. Without that every track needs one or two MusicBrainz requests at one per second: a few thousand tracks take hours the first time. Point `MB_CACHE_FILE` at the app's cache file so those lookups are shared with the app.
+It runs from any machine that reaches the Plex server. With the music available locally (`MUSIC_PATH`, and `PLEX_MUSIC_PATH` for the path Plex sees) the ids are read from the files directly. Otherwise they are read through Plex: the script downloads the first 64 KB of each file from the server, where FLAC tags live, and remembers the answer in `PLEX_TAG_CACHE` (default `~/.cache/plex-track-manager/plex_tags.json`), so a library of a few thousand tracks takes a few minutes the first time and seconds after that. Plex serves an MP3 without its ID3 tag, so through Plex an MP3's id cannot be read: it counts as unread, not as a file without an id. Deleting live files goes through Plex as well. A playlist with a file that could not be read gets nothing removed, since that file's ListenBrainz entry could go by mistake; adding goes ahead, the other playlists are still rectified, and the last line of the run counts the playlists that were held back. A playlist named in `LB_EXCLUDE_PLAYLISTS` is not read at all, so an audiobook playlist outside the music folder holds nothing back. Run it where the music is mounted to read every file. Without that every track needs one or two MusicBrainz requests at one per second: a few thousand tracks take hours the first time. Point `MB_CACHE_FILE` at the app's cache file so those lookups are shared with the app.
 
 ### dedupe_lb_playlists.py
 

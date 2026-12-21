@@ -13,6 +13,15 @@ import time
 # The filename predates ListenBrainz support and is kept so existing state is reused.
 SYNC_STATE_FILE = os.environ.get("SYNC_STATE_FILE", "") or "/data/lastfm_sync_state.json"
 
+# Steps of the running cycle that did not finish, as (step, reason). The recap
+# lists them, so a step that failed never reads as "nothing to do".
+step_failures: list[tuple[str, str]] = []
+
+
+def record_step_failure(step: str, reason: str) -> None:
+    """Remember for the recap that a step of this cycle did not finish."""
+    step_failures.append((step, reason))
+
 
 def createFolder(folder_path):
     try:

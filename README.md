@@ -65,7 +65,7 @@ Plex-Track-Manager syncs your Plex listening habits to ListenBrainz, generates *
 | `PLEX_SCAN_LIBRARIES` | Comma-separated Plex music library names to scan in full after downloads, as an alternative to `PLEX_MUSIC_PATH`. | No | |
 | `QUARANTINE_PATH` | Where downloads that fail validation (wrong video, live recording, wrong length) are moved. A quarantined track is not downloaded again until its file is removed from this folder. | No | `<MUSIC_PATH>/_quarantine` |
 | `DURATION_TOLERANCE` | Seconds a download may differ from the expected track length before it is quarantined. | No | a quarter of the track, at least 45 |
-| `LB_EXCLUDE_PLAYLISTS` | Comma-separated playlist names that are never pushed to ListenBrainz and never downloaded for, e.g. `Mashup,Bootlegs`. Use it for playlists of bootlegs and mashups, which MusicBrainz does not know. | No | |
+| `LB_EXCLUDE_PLAYLISTS` | Comma-separated playlist names that are never pushed to ListenBrainz and never downloaded for, e.g. `Mashup,Bootlegs`. Their files are not read either. Use it for playlists of bootlegs and mashups, which MusicBrainz does not know, and for playlists that are not music, such as audiobooks. | No | |
 | `ACOUSTID_KEY` | AcoustID application key (free, from [acoustid.org/new-application](https://acoustid.org/new-application)). With it, the sound confirms names: a download whose fingerprint names another song is quarantined, and a file without a recording id gets one from its fingerprint when the fingerprint agrees with the file's artist and title. Without it, names only. | Recommended | |
 | `ACOUSTID_USER_KEY` | Your personal AcoustID key (shown on your acoustid.org account page). Only used by `tools/scripts/set_track_id.py --submit` to teach AcoustID a fingerprint you matched by hand. | No | |
 
@@ -228,7 +228,7 @@ With `ACOUSTID_KEY` set, a file's sound is checked against its name. The image s
 
 MBID lookups are cached in memory and optionally persisted to `MB_CACHE_FILE`. The first sync cycle performs one MusicBrainz API request per track (rate-limited to 1 req/sec). Subsequent cycles skip already-cached lookups, making sync significantly faster.
 
-MusicBrainz sheds load with `503 busy` answers even for clients that stay under its rate limit. A lookup that gets one is retried for the time MusicBrainz asks (`Retry-After`), up to three attempts. Every busy answer also doubles the gap before the next request, up to 16 seconds, and every hit halves it again, so the app slows down for as long as MusicBrainz is busy. A lookup that still fails is never cached as "no match": the track is skipped for this cycle, counted in the log as "MusicBrainz unreachable", left out of the unmatched file, and looked up again next cycle. After three failed lookups in a row, lookups pause for 30 minutes so an outage does not stall the cycle or keep MusicBrainz busy. Only hits are persisted to `MB_CACHE_FILE`; genuine misses are remembered for the life of the process and looked up again after a restart.
+MusicBrainz sheds load with `503 busy` answers even for clients that stay under its rate limit. A lookup that gets one is retried for the time MusicBrainz asks (`Retry-After`), up to three attempts. Every busy answer also doubles the gap before the next request, up to 16 seconds, and every hit halves it again, so the app slows down for as long as MusicBrainz is busy. A lookup that still fails is never cached as "no match": the track is skipped for this cycle, counted in the log as "MusicBrainz unreachable", left out of the unmatched file, and looked up again next cycle. After three failed lookups in a row, lookups pause for 30 minutes so an outage does not stall the cycle or keep MusicBrainz busy. Hits are persisted to `MB_CACHE_FILE`, and so are genuine misses, with the time they were checked: a track MusicBrainz has no match for is not asked about again for 30 days, then once more, since MusicBrainz keeps adding recordings. A new or renamed file is a new artist and title, so it is looked up at once.
 
 A title that ends in a qualifier made only of filler words ("Take Me Into Your Skin - Mix", "Song (Original Mix)", "Song (Album Version)") is looked up as the plain song, because MusicBrainz has no recording by that name; "Club Mix", "Radio Edit" and "Remix" name other recordings and are kept. The sanitizer applies the same rule, so such a file is renamed to the MusicBrainz title.
 
@@ -267,6 +267,8 @@ A lookup asks for the studio recording. A well-known song has dozens of concert 
 ### ListenBrainz sync issues
 
 - `401`/`403` errors: check `LISTENBRAINZ_TOKEN` (Settings -> Music Services & API on listenbrainz.org) and that `LISTENBRAINZ_USERNAME` is spelled exactly as on your profile
+- "answered ... with something that is not JSON": ListenBrainz returned a page instead of data. The request is repeated after 10, 20 and 30 seconds; when it still fails the step is skipped for this cycle
+- The cycle recap ends with "Not finished this cycle" and the steps that failed, each with its reason. A step that failed has checked nothing, so the recap never calls that "up to date"; the next cycle tries again
 - "Listen rejected": the play had no artist or title in Plex, or a timestamp ListenBrainz does not accept; it is skipped and logged
 - Make sure your Plex libraries have music-type sections
 

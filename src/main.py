@@ -11,7 +11,7 @@ import re
 import logging
 import time
 
-from common_utils import warn_if_not_mounted, SYNC_STATE_FILE
+from common_utils import record_step_failure, warn_if_not_mounted, SYNC_STATE_FILE
 from plexapi.exceptions import Unauthorized
 from plexapi.server import PlexServer
 from requests.exceptions import ConnectionError, ConnectTimeout
@@ -49,6 +49,7 @@ from listenbrainz_utils import (
 )
 
 VERSION = "0.15.3" # x-release-please-version
+STEP_LB_TO_PLEX = "ListenBrainz playlists \u2192 Plex downloads"  # step 5, as the header and the recap name it
 
 log_level = (os.environ.get("LOG_LEVEL") or "INFO").upper()
 if log_level not in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
@@ -205,7 +206,7 @@ def main():
                 # tools/scripts/sync_playlists_to_lb.py is the rectifier with Plex as the source of truth.
                 sync_playlists_to_lb(plex, plex_json_path, lb_token, lb_username, mb_cache_file, unmatched_tracks_file,
                                      music_path=music_path, plex_music_path=os.environ.get("PLEX_MUSIC_PATH", ""))
-                log_step(5, total_steps, "ListenBrainz playlists \u2192 Plex downloads")
+                log_step(5, total_steps, STEP_LB_TO_PLEX)
                 plex_track_set = build_plex_track_set(plex)
                 plex_mbid_set = get_plex_mbid_set() | local_mbid_set()
                 check_lb_missing_tracks(plex_track_set, plex_mbid_set, lb_token, lb_username, music_path)
@@ -245,8 +246,10 @@ def check_lb_missing_tracks(plex_track_set: set, plex_mbid_set: set, lb_token: s
         lb_playlists = get_lb_playlists(lb_username, lb_token)
     except Exception as exc:
         logging.error(f"\U0000274C [LB] Could not fetch LB playlists: {exc}")
+        record_step_failure(STEP_LB_TO_PLEX, f"could not read your ListenBrainz playlists: {exc}")
         return
 
+    not_checked = []  # playlists ListenBrainz did not return the tracks of
     by_key = {}
     for pl in lb_playlists:
         by_key.setdefault(_title_key(pl["title"]), []).append(pl["title"])
@@ -266,6 +269,7 @@ def check_lb_missing_tracks(plex_track_set: set, plex_mbid_set: set, lb_token: s
             tracks = get_lb_playlist_tracks(pl["mbid"], lb_token, fetch_metadata=False)
         except Exception as exc:
             logging.warning(f"\u26A0\uFE0F  [LB] Could not fetch tracks for '{pl['title']}': {exc}")
+            not_checked.append(pl["title"])
             continue
 
         # Partition by MBID presence in plex_mbid_set
@@ -282,7 +286,8 @@ def check_lb_missing_tracks(plex_track_set: set, plex_mbid_set: set, lb_token: s
             tracks_with_meta = get_lb_playlist_tracks(pl["mbid"], lb_token, fetch_metadata=True)
         except Exception as exc:
             logging.warning(f"\u26A0\uFE0F  [LB] Could not fetch metadata for '{pl['title']}': {exc}")
-            tracks_with_meta = []
+            not_checked.append(pl["title"])
+            continue  # without names nothing can be matched or downloaded: not "all in Plex"
 
         unresolved_mbids = {t["mbid"] for t in unresolved}
         meta_map = {t["mbid"]: t for t in tracks_with_meta if t["mbid"]}
@@ -309,6 +314,10 @@ def check_lb_missing_tracks(plex_track_set: set, plex_mbid_set: set, lb_token: s
         else:
             logging.info(f"\U00002705 [LB] '{pl['title']}': all {len(tracks)} track(s) in Plex "
                          f"({len(tracks) - len(unresolved)} MBID + {len(unresolved)} text match)")
+
+    if not_checked:
+        record_step_failure(STEP_LB_TO_PLEX, f"{len(not_checked)} playlist(s) not checked, ListenBrainz did not "
+                                             f"return their tracks: {', '.join(not_checked)}")
 
 
 def process_one_star_deletions(plex, lb_token: str = "", lb_username: str = "") -> None:
@@ -355,6 +364,8 @@ def process_one_star_deletions(plex, lb_token: str = "", lb_username: str = "") 
             "[CRITICAL][LB] One or more 1-star tracks could NOT be removed from ListenBrainz. "
             "See above entries for details."
         )
+        record_step_failure("1-star cleanup", "a deleted track could not be removed from ListenBrainz, "
+                                              "see the CRITICAL lines above")
 
     if total_deleted:
         logging.info(f"\U0001F5D1\uFE0F  [CLEANUP] Done - deleted {total_deleted} tracks")

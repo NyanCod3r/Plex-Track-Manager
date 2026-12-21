@@ -10,7 +10,7 @@ Handles:
 """
 
 from typing import List, Dict, Optional
-from common_utils import createFolder, SYNC_STATE_FILE
+from common_utils import createFolder, step_failures, SYNC_STATE_FILE
 from plexapi.server import PlexServer
 from youtubesearchpython import VideosSearch
 
@@ -1402,6 +1402,7 @@ download_stats = {
 
 def reset_stats():
     global download_stats
+    step_failures.clear()
     download_stats = {
         "downloads_attempted": 0,
         "downloads_successful": 0,
@@ -1501,7 +1502,13 @@ def print_sync_recap(elapsed: float = None):
             for e in entries:
                 lines.append(f"     - {e['artist']} - {e['track']}")
 
-    if not any([download_stats["downloaded_tracks"], download_stats["failed_tracks"], download_stats["deleted_tracks"]]):
+    if step_failures:
+        # A step that failed did not check anything: never report that as "up to date".
+        lines.append("")
+        lines.append(f"  \u26A0\uFE0F  Not finished this cycle, tried again in the next one ({len(step_failures)}):")
+        for step, reason in step_failures:
+            lines.append(f"     - {step}: {reason}")
+    elif not any([download_stats["downloaded_tracks"], download_stats["failed_tracks"], download_stats["deleted_tracks"]]):
         lines.append("")
         lines.append("  \U00002705 Nothing to do - all playlists up to date.")
 

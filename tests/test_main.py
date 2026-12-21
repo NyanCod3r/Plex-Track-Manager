@@ -1,6 +1,7 @@
 from unittest.mock import patch, MagicMock, PropertyMock
 import unittest
 import os
+import shutil
 import tempfile
 import sys
 
@@ -984,6 +985,7 @@ class TestMusicBrainzLookupResilience(unittest.TestCase):
         import listenbrainz_utils as lb
         self.lb = lb
         lb._mb_cache.clear()
+        lb._mb_miss_checked.clear()
         lb._mb_consecutive_failures = 0
         lb._mb_down_until = 0.0
         lb._mb_last_request = 0.0
@@ -1142,7 +1144,42 @@ class TestMusicBrainzLookupResilience(unittest.TestCase):
             self.assertEqual(self.lb._mb_cache, {("a", "hit"): "rec-1"})
             self.lb._mb_cache[("a", "miss")] = ""
             self.lb._save_mb_cache(path)
-            self.assertEqual(json.load(open(path)), {"a\x1fhit": "rec-1"})
+            self.assertEqual(json.load(open(path)), {"a\x1fhit": "rec-1"}, "a miss nobody checked is not kept")
+
+    @patch("listenbrainz_utils.time.sleep")
+    def test_a_checked_miss_is_not_asked_again_for_30_days(self, _sleep):
+        import json
+        nothing = self._resp(200, {"recordings": []})
+        with patch.object(self.lb._session, "get", return_value=nothing) as mock_get:
+            self.assertEqual(self.lb._lookup_mbid("Dank Tank", "Pokemon Theme"), "")
+        searches = mock_get.call_count
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "mb.json")
+            self.lb._save_mb_cache(path)
+            self.lb._load_mb_cache(path)  # every cycle reloads the file
+            with patch.object(self.lb._session, "get") as mock_get:
+                self.assertEqual(self.lb._lookup_mbid("Dank Tank", "Pokemon Theme"), "")
+            mock_get.assert_not_called()
+            self.assertEqual(self.lb.get_plex_mbid_set(), set())
+            raw = json.load(open(path))
+            key = next(k for k in raw if k.startswith(self.lb.MB_MISS_PREFIX))
+            raw[key] -= 31 * 24 * 3600  # the check was 31 days ago
+            json.dump(raw, open(path, "w"))
+            self.lb._load_mb_cache(path)
+            with patch.object(self.lb._session, "get", return_value=nothing) as mock_get:
+                self.assertEqual(self.lb._lookup_mbid("Dank Tank", "Pokemon Theme"), "")
+            self.assertEqual(mock_get.call_count, searches, "asked again, once")
+
+    @patch("listenbrainz_utils.time.sleep")
+    def test_a_miss_older_than_30_days_in_memory_is_asked_again(self, _sleep):
+        import time as real_time
+        key = ("dank tank", "pokemon theme")
+        self.lb._mb_cache[key] = ""
+        self.lb._mb_miss_checked[key] = real_time.time() - 31 * 24 * 3600
+        hit = self._resp(200, {"recordings": [self._rec("rec-new", "Pokemon Theme", "Dank Tank")]})
+        with patch.object(self.lb._session, "get", return_value=hit):
+            self.assertEqual(self.lb._lookup_mbid("Dank Tank", "Pokemon Theme"), "rec-new")
+        self.assertNotIn(key, self.lb._mb_miss_checked, "a hit is no miss any more")
 
     @patch("listenbrainz_utils._lb_post")
     def test_unreachable_tracks_are_not_reported_as_unmatched(self, mock_post):
@@ -1178,12 +1215,12 @@ class TestPlaylistSyncRectify(unittest.TestCase):
         {"title": "The Show Never Ends", "creator": "Joey Risdon", "mbid": "rec-show", "index": 4, "album": "", "duration": None},
     ]
 
-    def _run(self, **kwargs):
+    def _run(self, plex=None, existing=({"title": "Metal", "mbid": "pl-1"},), **kwargs):
         import listenbrainz_utils as lb
         lb._mb_cache.clear()
-        with patch("listenbrainz_utils._load_plex_playlists", return_value=[dict(p, items=[dict(i) for i in p["items"]]) for p in self.PLEX]), \
+        with patch("listenbrainz_utils._load_plex_playlists", return_value=[dict(p, items=[dict(i) for i in p["items"]]) for p in plex or self.PLEX]), \
              patch("listenbrainz_utils._load_json_playlists", return_value=[]), \
-             patch("listenbrainz_utils.get_lb_playlists", return_value=[{"title": "Metal", "mbid": "pl-1"}]), \
+             patch("listenbrainz_utils.get_lb_playlists", return_value=list(existing)), \
              patch("listenbrainz_utils.get_lb_playlist_tracks", return_value=[dict(t) for t in self.LB]) as get_tracks, \
              patch("listenbrainz_utils._lookup_mbid", side_effect=lambda a, t: {"Untagged": "rec-untagged"}.get(t, "")) as lookup, \
              patch("listenbrainz_utils.add_tracks_to_lb_playlist", return_value=(1, 0)) as add, \
@@ -1214,29 +1251,49 @@ class TestPlaylistSyncRectify(unittest.TestCase):
         remove.assert_not_called()
         self.assertEqual((summary["added"], summary["removed"], summary["updated"]), (1, 2, 1))
 
-    def test_no_removal_when_no_file_could_be_read(self):
-        import listenbrainz_utils as lb
-        lb.plex_load_stats.update(tagged=0, untagged=4, unreachable=4, read=0)
-        try:
-            with patch("listenbrainz_utils._load_plex_playlists", side_effect=lambda *a, **k: [dict(p, items=[dict(i) for i in p["items"]]) for p in self.PLEX]):
-                summary, add, remove, _, _ = self._run(remove_extra=True, music_path="/nowhere")
-        finally:
-            lb.plex_load_stats.update(tagged=0, untagged=0, unreachable=0, read=0)
-        remove.assert_not_called()
-        add.assert_called_once()
-        self.assertEqual(summary["removed"], 0)
+    def _read(self, playlist, unread=()):
+        """The playlist as _load_plex_playlists returns it: every file read, except the titles in unread."""
+        return dict(playlist, items=[dict(i, tag_read=i["title"] not in unread) for i in playlist["items"]])
 
-    def test_no_removal_when_some_files_could_not_be_read(self):
+    def test_no_removal_from_a_playlist_with_a_file_that_could_not_be_read(self):
+        every = [i["title"] for i in self.PLEX[0]["items"]]
+        for unread in (every, ["Untagged"]):
+            summary, add, remove, _, _ = self._run(plex=[self._read(self.PLEX[0], unread)], remove_extra=True)
+            remove.assert_not_called()
+            add.assert_called_once()
+            self.assertEqual((summary["removed"], summary["removal_blocked"]), (0, 1), unread)
+        summary, _, remove, _, _ = self._run(plex=[self._read(self.PLEX[0])], remove_extra=True)
+        self.assertEqual((summary["removed"], summary["removal_blocked"]), (2, 0),
+                         "a file that was read and has no id blocks nothing")
+
+    def test_an_unreadable_playlist_does_not_hold_the_others_back(self):
+        """On 20/12/2026 the 439 MP3 chapters of an audiobook playlist outside MUSIC_PATH blocked every removal."""
+        audiobook = {"title": "Dune 1", "items": [
+            {"title": "Chapter 1", "artist": "Frank Herbert", "mbid": "", "tag_read": False}]}
+        summary, _, remove, _, get_tracks = self._run(
+            plex=[audiobook, self._read(self.PLEX[0])], remove_extra=True,
+            existing=[{"title": "Dune 1", "mbid": "pl-dune"}, {"title": "Metal", "mbid": "pl-1"}])
+        self.assertEqual([(c.args[0], c.args[2]) for c in remove.call_args_list], [("pl-1", 3), ("pl-1", 1)])
+        self.assertEqual((summary["removed"], summary["removal_blocked"]), (2, 1))
+        self.assertEqual([(c.args[0], c.kwargs["fetch_metadata"]) for c in get_tracks.call_args_list],
+                         [("pl-dune", False), ("pl-1", True)], "names are only asked for where something may go")
+
+    def test_playlists_that_are_never_synced_are_not_read(self):
         import listenbrainz_utils as lb
-        lb.plex_load_stats.update(tagged=3, untagged=1, unreachable=1, read=3)
-        try:
-            with patch("listenbrainz_utils._load_plex_playlists", side_effect=lambda *a, **k: [dict(p, items=[dict(i) for i in p["items"]]) for p in self.PLEX]):
-                summary, add, remove, _, _ = self._run(remove_extra=True, music_path="/nowhere")
-        finally:
-            lb.plex_load_stats.update(tagged=0, untagged=0, unreachable=0, read=0)
-        remove.assert_not_called()
-        add.assert_called_once()
-        self.assertEqual(summary["removed"], 0)
+
+        def playlist(title):
+            pl = MagicMock(title=title)
+            pl.items.return_value = []
+            return pl
+
+        metal, dune, weekly = playlist("Metal"), playlist("Dune 1"), playlist("Discover Weekly")
+        plex = MagicMock()
+        plex.playlists.return_value = [metal, dune, weekly]
+        with patch.dict(os.environ, {"LB_EXCLUDE_PLAYLISTS": "dune 1"}):
+            lb._load_plex_playlists(plex, "/music", "")
+        metal.items.assert_called_once()
+        dune.items.assert_not_called()
+        weekly.items.assert_not_called()
 
     def test_only_filters_playlists(self):
         summary, add, _, _, _ = self._run(only={"Other"})
@@ -1534,7 +1591,7 @@ class TestLiveRecordingRecovery(unittest.TestCase):
             self.assertEqual(search.call_count, 2)  # strict then loose
             self.assertEqual(self.lb._lookup_studio_mbid("KEXP", "Old Devils"), "")
             self.assertEqual(search.call_count, 2)
-        # The miss survives a save/load round trip, unlike plain name misses.
+        # The miss survives a save/load round trip.
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "mb.json")
             self.lb._save_mb_cache(path)
@@ -3117,3 +3174,274 @@ class TestSetAsideCopiesAreNotDownloadedAgain(unittest.TestCase):
                 plex_utils.ensure_local_files([{"title": "Rainbow In The Sky", "artist": "DJ Paul Elstak", "album": ""}],
                                               "Party.Freak", music)
                 download.assert_called_once()
+
+
+class TestConvertWavToFlac(unittest.TestCase):
+    """convert_wav_to_flac.py: the same audio in a .flac, with the tags the app reads, and the WAV set aside."""
+
+    MBID = "6c608e96-9a43-4cd3-83a9-476172caaf63"
+
+    def _wav(self, path, seed=1, tagged=False):
+        """A fifth of a second of 16-bit stereo noise; returns its samples."""
+        import random
+        import wave
+        frames = random.Random(seed).randbytes(44100 // 5 * 4)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with wave.open(path, "wb") as out:
+            out.setnchannels(2)
+            out.setsampwidth(2)
+            out.setframerate(44100)
+            out.writeframes(frames)
+        if tagged:
+            from mutagen.id3 import APIC, TALB, TIT2, TPE1, TRCK, TXXX, UFID
+            from mutagen.wave import WAVE
+            audio = WAVE(path)
+            audio.add_tags()
+            for frame in (TIT2(encoding=3, text=["Say Aha"]), TPE1(encoding=3, text=["Santogold"]),
+                          TALB(encoding=3, text=["Santogold"]), TRCK(encoding=3, text=["4/12"]),
+                          UFID(owner="http://musicbrainz.org", data=self.MBID.encode()),
+                          TXXX(encoding=3, desc="MusicBrainz Artist Id", text=["artist-id"]),
+                          APIC(encoding=3, mime="image/png", type=3, desc="", data=b"\x89PNG cover")):
+                audio.tags.add(frame)
+            audio.save()
+        return frames
+
+    def _run(self, mod, music, *flags, root=None):
+        import io
+        with patch.dict(os.environ, {"MUSIC_PATH": music}), \
+                patch.object(sys, "argv", ["convert_wav_to_flac.py", "--root", root or music, *flags]), \
+                patch("sys.stdout", new_callable=io.StringIO) as out:
+            code = mod.main()
+        return code, out.getvalue()
+
+    def _files(self, folder):
+        return sorted(os.path.relpath(os.path.join(d, f), folder) for d, _, names in os.walk(folder) for f in names)
+
+    def test_dry_run_changes_nothing_and_never_enters_set_aside_folders(self):
+        mod = _load_script("convert_wav_to_flac")
+        with tempfile.TemporaryDirectory() as music:
+            self._wav(os.path.join(music, "Cringe.80", "Santogold", "04 Say Aha.wav"), tagged=True)
+            self._wav(os.path.join(music, "_quarantine", "Cringe.80", "Copy.wav"))
+            self._wav(os.path.join(music, "_wav_originals", "Breaks", "Done.wav"))
+            self._wav(os.path.join(music, "Breaks", ".stversions", "Old.wav"))
+            before = self._files(music)
+            code, out = self._run(mod, music)
+            self.assertEqual(code, 0)
+            self.assertIn("Found 1 .wav file(s)", out)
+            self.assertIn("would convert 1, have a .flac next to them 0, carry tags 1 (a MusicBrainz id 1)", out)
+            self.assertEqual(self._files(music), before)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+    def test_same_audio_same_tags_and_the_wav_goes_to_the_music_folder(self):
+        import stat
+        import subprocess
+        import plex_utils
+        from mutagen.flac import FLAC
+        mod = _load_script("convert_wav_to_flac")
+        with tempfile.TemporaryDirectory() as music:
+            tagged = os.path.join(music, "Cringe.80", "Santogold", "Santogold", "04 Say Aha.wav")
+            plain = os.path.join(music, "Breaks", "Hustle Athletics - San Francisco.wav")
+            frames = self._wav(tagged, tagged=True)
+            self._wav(plain, seed=2)
+            os.chmod(tagged, 0o640)
+
+            # One playlist folder: the WAV still leaves it, for the music folder, where no Plex library looks.
+            code, out = self._run(mod, music, "--apply", root=os.path.join(music, "Breaks"))
+            self.assertEqual(code, 0, out)
+            self.assertIn("converted 1, already converted 0, flac exists 0, not identical 0, failed 0", out)
+            self.assertEqual(self._files(os.path.join(music, "Breaks")), ["Hustle Athletics - San Francisco.flac"])
+            self.assertNotIn("title", FLAC(plain[:-4] + ".flac"), "a WAV without tags gets none")
+
+            code, out = self._run(mod, music, "--apply")
+            self.assertEqual(code, 0, out)
+            self.assertIn("converted 1, already converted 0", out)
+            flac = tagged[:-4] + ".flac"
+            decoded = subprocess.run(["ffmpeg", "-v", "error", "-i", flac, "-f", "s16le", "-"],
+                                     capture_output=True).stdout
+            self.assertEqual(decoded, frames, "the FLAC decodes to the WAV's samples, bit for bit")
+            self.assertEqual(stat.S_IMODE(os.stat(flac).st_mode), 0o640)
+            audio = FLAC(flac)
+            self.assertEqual(audio.tags.as_dict(), {
+                "title": ["Say Aha"], "artist": ["Santogold"], "album": ["Santogold"],
+                "tracknumber": ["4"], "tracktotal": ["12"],
+                "musicbrainz_trackid": [self.MBID], "musicbrainz_artistid": ["artist-id"]})
+            self.assertEqual([p.data for p in audio.pictures], [b"\x89PNG cover"])
+            self.assertEqual(plex_utils._read_file_mbid(flac), self.MBID, "the app reads the id the WAV carried")
+
+            self.assertEqual(self._files(music), [
+                "Breaks/Hustle Athletics - San Francisco.flac",
+                "Cringe.80/Santogold/Santogold/04 Say Aha.flac",
+                "_wav_originals/Breaks/Hustle Athletics - San Francisco.wav",
+                "_wav_originals/Cringe.80/Santogold/Santogold/04 Say Aha.wav",
+                "_wav_originals/moves.tsv"])
+            with open(os.path.join(music, "_wav_originals", "moves.tsv")) as fh:
+                log = fh.read().splitlines()
+            self.assertEqual(log[0], "date\tfrom\tto\treplaced by")
+            self.assertEqual(log[2].split("\t")[1:], [
+                tagged, os.path.join(music, "_wav_originals", os.path.relpath(tagged, music)), flac])
+
+            code, out = self._run(mod, music, "--apply")
+            self.assertIn("Found 0 .wav file(s)", out, "a second run has nothing left to do")
+
+    def _fake_encode(self, src, dst):
+        open(dst, "wb").close()
+        return ""
+
+    def test_audio_flac_cannot_hold_exactly_is_left_alone(self):
+        mod = _load_script("convert_wav_to_flac")
+        with tempfile.TemporaryDirectory() as music:
+            self._wav(os.path.join(music, "Dark", "Float.wav"))
+            with patch.object(mod, "FFMPEG", "ffmpeg"), patch.object(mod, "encode", side_effect=self._fake_encode), \
+                    patch.object(mod, "audio_md5", side_effect=lambda p: "a" if p.endswith(".wav") else "b"):
+                code, out = self._run(mod, music, "--apply")
+            self.assertEqual(code, 0)
+            self.assertIn("[not identical] Dark/Float.wav", out)
+            self.assertEqual(self._files(music), ["Dark/Float.wav"], "no .flac, no leftover, the WAV in place")
+
+    def test_ffmpeg_failure_changes_nothing_and_says_why(self):
+        mod = _load_script("convert_wav_to_flac")
+        with tempfile.TemporaryDirectory() as music:
+            self._wav(os.path.join(music, "Dark", "Broken.wav"))
+            with patch.object(mod, "FFMPEG", "ffmpeg"), \
+                    patch.object(mod, "encode", return_value="Invalid data found when processing input"):
+                code, out = self._run(mod, music, "--apply")
+            self.assertEqual(code, 1)
+            self.assertIn("[failed] Dark/Broken.wav: Invalid data found when processing input", out)
+            self.assertEqual(self._files(music), ["Dark/Broken.wav"])
+
+    def test_a_flac_of_the_same_name_is_never_overwritten(self):
+        mod = _load_script("convert_wav_to_flac")
+        with tempfile.TemporaryDirectory() as music:
+            for name in ("Interrupted.wav", "Other.wav"):
+                self._wav(os.path.join(music, "Dark", name))
+            for name in ("Interrupted.flac", "Other.flac"):
+                open(os.path.join(music, "Dark", name), "wb").close()
+            md5 = {"Interrupted.wav": "1", "Interrupted.flac": "1", "Other.wav": "2", "Other.flac": "3"}
+            with patch.object(mod, "FFMPEG", "ffmpeg"), patch.object(mod, "encode") as encode, \
+                    patch.object(mod, "audio_md5", side_effect=lambda p: md5[os.path.basename(p)]):
+                code, out = self._run(mod, music, "--apply")
+            encode.assert_not_called()
+            self.assertEqual(code, 0)
+            self.assertIn("converted 0, already converted 1, flac exists 1", out)
+            self.assertIn("[flac exists] Dark/Other.wav", out)
+            self.assertEqual(self._files(music), [
+                "Dark/Interrupted.flac", "Dark/Other.flac", "Dark/Other.wav",
+                "_wav_originals/Dark/Interrupted.wav", "_wav_originals/moves.tsv"])
+
+    def test_apply_without_ffmpeg_stops_before_touching_anything(self):
+        import io
+        mod = _load_script("convert_wav_to_flac")
+        with tempfile.TemporaryDirectory() as music:
+            self._wav(os.path.join(music, "Dark", "Song.wav"))
+            with patch.object(mod, "FFMPEG", ""), patch("sys.stderr", new_callable=io.StringIO) as err:
+                with self.assertRaises(SystemExit) as stop:
+                    self._run(mod, music, "--apply")
+            self.assertEqual(stop.exception.code, 2)
+            self.assertIn("ffmpeg not found", err.getvalue())
+            self.assertEqual(self._files(music), ["Dark/Song.wav"])
+
+
+class TestListenBrainzAnswersThatAreNotJson(unittest.TestCase):
+    """On 20/12/2026 ListenBrainz answered the playlist list with a page that was not JSON, twice in 25 seconds:
+    both playlist steps were skipped and the recap still said "all playlists up to date"."""
+
+    def _resp(self, status=200, payload=None):
+        resp = MagicMock(status_code=status, ok=status < 400)
+        if payload is None:
+            resp.json.side_effect = ValueError("Expecting value: line 1 column 1 (char 0)")
+        else:
+            resp.json.return_value = payload
+        return resp
+
+    @patch("listenbrainz_utils.time.sleep")
+    def test_a_get_is_asked_again_until_the_answer_is_json(self, sleep):
+        import listenbrainz_utils as lb
+        answers = [self._resp(), self._resp(), self._resp(payload={"playlists": []})]
+        with patch.object(lb._session, "request", side_effect=answers) as request:
+            self.assertEqual(lb.get_lb_playlists("user", "tok"), [])
+        self.assertEqual(request.call_count, 3)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [10, 20])
+
+    @patch("listenbrainz_utils.time.sleep")
+    def test_it_gives_up_in_plain_words(self, _sleep):
+        import requests
+        import listenbrainz_utils as lb
+        with patch.object(lb._session, "request", return_value=self._resp()) as request:
+            with self.assertRaises(requests.RequestException) as failure:
+                lb.get_lb_playlists("user", "tok")
+        self.assertEqual(request.call_count, 4)
+        self.assertIn("with something that is not JSON (HTTP 200), 4 times in a row", str(failure.exception))
+
+    @patch("listenbrainz_utils.time.sleep")
+    def test_a_post_is_never_sent_twice_and_an_error_status_is_the_callers(self, sleep):
+        import listenbrainz_utils as lb
+        with patch.object(lb._session, "request", return_value=self._resp()) as request:
+            lb._lb_post("/1/playlist/pl-1/item/delete", "tok", {"index": 0, "count": 1})
+        self.assertEqual(request.call_count, 1, "a delete sent twice removes the next song")
+        with patch.object(lb._session, "request", return_value=self._resp(status=503)) as request:
+            self.assertEqual(lb._lb_request("GET", "/1/user/u/playlists", "tok").status_code, 503)
+        self.assertEqual(request.call_count, 1)
+        sleep.assert_not_called()
+
+
+class TestRecapNamesFailedSteps(unittest.TestCase):
+    """A step that failed has checked nothing: the recap names it and never says "up to date"."""
+
+    STEP_4 = "Plex playlists \u2192 ListenBrainz"
+    STEP_5 = "ListenBrainz playlists \u2192 Plex downloads"
+
+    def setUp(self):
+        import plex_utils
+        plex_utils.reset_stats()
+
+    tearDown = setUp
+
+    def _recap(self):
+        import plex_utils
+        with self.assertLogs(level="INFO") as logs:
+            plex_utils.print_sync_recap()
+        return "\n".join(logs.output)
+
+    def test_a_failed_step_is_never_up_to_date(self):
+        import plex_utils
+        from common_utils import record_step_failure
+        self.assertIn("Nothing to do - all playlists up to date.", self._recap())
+        record_step_failure(self.STEP_4, "could not read your ListenBrainz playlists: not JSON")
+        text = self._recap()
+        self.assertIn("Not finished this cycle, tried again in the next one (1):", text)
+        self.assertIn(f"- {self.STEP_4}: could not read your ListenBrainz playlists: not JSON", text)
+        self.assertNotIn("up to date", text)
+        plex_utils.reset_stats()
+        self.assertIn("Nothing to do", self._recap(), "the next cycle starts clean")
+
+    def test_both_playlist_steps_report_that_listenbrainz_did_not_answer(self):
+        import requests
+        import listenbrainz_utils as lb
+        import main
+        from common_utils import step_failures
+        boom = requests.RequestException("ListenBrainz answered with something that is not JSON")
+        plex = [{"title": "Metal", "items": [{"title": "Orion", "artist": "Metallica", "mbid": "rec-orion"}]}]
+        with patch("listenbrainz_utils._load_plex_playlists", return_value=plex), \
+                patch("listenbrainz_utils._load_json_playlists", return_value=[]), \
+                patch("listenbrainz_utils.get_lb_playlists", side_effect=boom):
+            summary = lb.sync_playlists_to_lb(MagicMock(), "", "tok", "user")
+        with patch("main.get_lb_playlists", side_effect=boom), patch("main.ensure_local_files") as ensure:
+            main.check_lb_missing_tracks(set(), set(), "tok", "user", "/music")
+        ensure.assert_not_called()
+        self.assertEqual(summary["errors"], 1)
+        self.assertEqual([step for step, _ in step_failures], [self.STEP_4, self.STEP_5])
+        self.assertNotIn("up to date", self._recap())
+
+    @patch("main.time.sleep")
+    def test_a_playlist_listenbrainz_did_not_return_is_not_called_complete(self, _sleep):
+        import main
+        from common_utils import step_failures
+        bare = [{"title": "", "creator": "", "album": "", "index": 0, "mbid": "rec-1", "duration": None}]
+        with patch("main.get_lb_playlists", return_value=[{"title": "Metal", "mbid": "pl-1"}]), \
+                patch("main.get_lb_playlist_tracks", side_effect=[bare, ValueError("no names")]), \
+                patch("main.ensure_local_files") as ensure, self.assertLogs(level="INFO") as logs:
+            main.check_lb_missing_tracks(set(), set(), "tok", "user", "/music")
+        ensure.assert_not_called()
+        self.assertNotIn("in Plex", "\n".join(logs.output))
+        self.assertEqual(step_failures, [
+            (self.STEP_5, "1 playlist(s) not checked, ListenBrainz did not return their tracks: Metal")])

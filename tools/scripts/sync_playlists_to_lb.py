@@ -38,8 +38,10 @@ Environment variables (same as the app):
 
 Without the music mounted here, each file's id tag is read through the Plex
 server: the first 64 KB of the file, one small request per track, once.
-Plex serves an MP3 without its ID3 tag, so an MP3's id is only read on disk;
-when any file cannot be read, nothing is removed from ListenBrainz.
+Plex serves an MP3 without its ID3 tag, so an MP3's id is only read on disk.
+A playlist with a file that cannot be read gets nothing removed from
+ListenBrainz; the other playlists are still rectified. Playlists named in
+LB_EXCLUDE_PLAYLISTS are not read at all.
 
 A Plex track whose title or file name says it is a concert recording ("Orion
 (Turin, Italy - February 10, 2018)", "One - Live at Wembley") is put on
@@ -128,6 +130,8 @@ def main():
           f"tracks added {summary['added']}, removed {summary['removed']}, errors {summary['errors']}"
           + (f", {summary['live_replaced']} live recording(s) replaced by the studio track" if summary.get("live_replaced") else "")
           + (f", {summary['live_deleted']} live file(s) deleted" if summary.get("live_deleted") else "")
+          + (f", nothing removed from {summary['removal_blocked']} playlist(s) with unreadable files"
+             if summary.get("removal_blocked") else "")
           + (f", {summary['unreachable']} skipped (MusicBrainz {mb_note})"
              if summary.get("unreachable") else ""))
     if summary.get("scan_folders") and not args.dry_run:
