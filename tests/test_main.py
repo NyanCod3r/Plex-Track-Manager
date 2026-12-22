@@ -3583,3 +3583,110 @@ class TestIdsAreOnlyWrittenWhereTheyCanBe(unittest.TestCase):
             lb._load_plex_playlists(plex, "/music", "")
         self.assertIn("Plex could not list the playlist 'Cinematic.Orchestra', so it is not synced", "\n".join(logs.output))
         fine.items.assert_called_once()
+
+
+class TestUndoDownloads(unittest.TestCase):
+    """undo_downloads.py: the files the last cycle's recap names as downloaded are deleted, and nothing else."""
+
+    RECAP_AT = "2026-12-21 22:17:43"  # this recap's cycle ran 125 minutes: it started at 20:12:43
+
+    def setUp(self):
+        import plex_utils
+        self.music = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.music, ignore_errors=True)
+        self.addCleanup(plex_utils.reset_stats)
+
+    def _log(self, downloaded, failed=()):
+        """The app's log of a finished cycle, with the recap as the app itself prints it."""
+        import plex_utils
+        plex_utils.reset_stats()
+        for playlist, artist, track in downloaded:
+            plex_utils.track_download_success(playlist, artist, track)
+        for playlist, artist, track in failed:
+            plex_utils.track_download_failure(playlist, artist, track, "no YouTube video matched the title")
+        with self.assertLogs(level="INFO") as logs:
+            plex_utils.print_sync_recap(125 * 60)
+        return ("2026-12-21 20:12:43,982 INFO: [CYCLE 1] Starting sync cycle\n"
+                f"{self.RECAP_AT},960 INFO: {logs.records[-1].getMessage()}\n"
+                "2026-12-21 22:17:44,001 INFO: [SLEEP] Waiting 604800s before next sync cycle...\n")
+
+    def _file(self, playlist, artist, album, track, ext=".flac", hours=1):
+        """A file where the app files a download, written this many hours after the cycle started."""
+        import datetime
+        import plex_utils
+        safe_artist = plex_utils.sanitizeFilename(artist)
+        folder = os.path.join(self.music, playlist, safe_artist, album)
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, f"{safe_artist} - {plex_utils.sanitizeFilename(track)}{ext}")
+        open(path, "w").close()
+        written = datetime.datetime(2026, 12, 21, 20, 12, 43).timestamp() + hours * 3600
+        os.utime(path, (written, written))
+        return path
+
+    def _run(self, log, *flags):
+        import io
+        mod = _load_script("undo_downloads")
+        stdin = io.TextIOWrapper(io.BytesIO(log.encode("utf-8")), encoding="utf-8")
+        with patch.object(sys, "argv", ["undo_downloads.py", "--root", self.music, *flags]), \
+                patch("sys.stdin", stdin), patch("sys.stdout", new_callable=io.StringIO) as out:
+            code = mod.main()
+        return code, out.getvalue()
+
+    def test_dry_run_lists_and_apply_deletes_only_the_downloads(self):
+        mine = self._file("Metal", "Monster Magnet", "Powertrip", "Space Lord")
+        kept = self._file("Metal", "Monster Magnet", "Powertrip", "Tractor", hours=-24)
+        alone = self._file("Funk.Stuff", "The Vane", "Single", "Beck", ext=".mp3")
+        log = self._log([("Metal", "Monster Magnet", "Space Lord"), ("Funk.Stuff", "The Vane", "Beck")],
+                        failed=[("Metal", "Monster Magnet", "Tractor")])
+
+        code, out = self._run(log)
+        self.assertEqual(code, 0)
+        self.assertIn("Cycle started 21/12/2026 20:12, its recap lists 2 download(s).", out)
+        self.assertIn("would delete  " + os.path.relpath(mine, self.music), out)
+        self.assertIn("would delete 2, left alone 0", out)
+        self.assertTrue(os.path.exists(mine) and os.path.exists(alone))
+
+        code, out = self._run(log, "--apply")
+        self.assertIn("deleted 2, left alone 0", out)
+        self.assertFalse(os.path.exists(mine) or os.path.exists(alone))
+        self.assertTrue(os.path.exists(kept))  # named in the recap as failed only, and older than the cycle
+        self.assertFalse(os.path.exists(os.path.join(self.music, "Funk.Stuff", "The Vane")))  # emptied folders go
+        self.assertTrue(os.path.isdir(os.path.join(self.music, "Funk.Stuff")))  # the playlist's folder stays
+
+    def test_names_follow_the_apps_file_naming(self):
+        """AC/DC is filed as ACDC and "&" as "And"; an artist or a title can hold " - " itself."""
+        acdc = self._file("Metal", "AC/DC", "Back In Black", "Rock & Roll Ain't Noise Pollution")
+        dash = self._file("HipHop", "Urban Dance Squad", "Single", "Inside - Outsider")
+        self.assertTrue(acdc.endswith(os.path.join("ACDC", "Back In Black", "ACDC - Rock And Roll Ain't Noise Pollution.flac")))
+        log = self._log([("Metal", "AC/DC", "Rock & Roll Ain't Noise Pollution"),
+                         ("HipHop", "Urban Dance Squad", "Inside - Outsider")])
+        code, out = self._run(log, "--apply")
+        self.assertIn("deleted 2, left alone 0", out)
+        self.assertFalse(os.path.exists(acdc) or os.path.exists(dash))
+
+    def test_an_older_file_and_a_name_two_files_have_are_left_alone(self):
+        old = self._file("Metal", "Pantera", "Vulgar Display Of Power", "Walk", hours=-24)
+        flac = self._file("Metal", "Down", "Nola", "Bury Me In Smoke")
+        mp3 = self._file("Metal", "Down", "Single", "Bury Me In Smoke", ext=".mp3")
+        log = self._log([("Metal", "Pantera", "Walk"), ("Metal", "Down", "Bury Me In Smoke"),
+                         ("Metal", "Kyuss", "Green Machine")])
+        code, out = self._run(log, "--apply")
+        self.assertIn("deleted 0, left alone 3", out)
+        self.assertIn("[Metal] Pantera - Walk: its file is older than the cycle", out)
+        self.assertIn("[Metal] Down - Bury Me In Smoke: 2 files have that name", out)
+        self.assertIn("[Metal] Kyuss - Green Machine: no file found", out)
+        self.assertTrue(os.path.exists(old) and os.path.exists(flac) and os.path.exists(mp3))
+
+    def test_only_the_last_recap_counts_and_a_log_without_one_deletes_nothing(self):
+        first = self._file("Metal", "Kyuss", "Blues For The Red Sun", "Green Machine")
+        last = self._file("Metal", "Monster Magnet", "Powertrip", "Space Lord")
+        log = self._log([("Metal", "Kyuss", "Green Machine")]) + self._log([("Metal", "Monster Magnet", "Space Lord")])
+        code, out = self._run(log, "--apply")
+        self.assertIn("deleted 1, left alone 0", out)
+        self.assertTrue(os.path.exists(first))
+        self.assertFalse(os.path.exists(last))
+
+        code, out = self._run("2026-12-21 20:12:43,982 INFO: [CYCLE 1] Starting sync cycle\n", "--apply")
+        self.assertEqual(code, 1)
+        self.assertIn("No cycle recap in the log", out)
+        self.assertTrue(os.path.exists(first))

@@ -40,6 +40,7 @@ docker exec -it plex-track-manager python3 /app/tools/scripts/sanitize_tracks.py
 | A playlist folder contains a copy of itself (`Genre/Genre/...`) | `find_nested_genre_dupes.py` |
 | Empty folders left behind after moving files | `remove_empty_folders.py` |
 | Rate a whole Plex playlist at once (for example 1 star to purge it) | `plex_rate_playlist.py` |
+| The last cycle downloaded tracks you do not want (ListenBrainz held wrong entries) | `undo_downloads.py` |
 | Make ListenBrainz playlists match Plex playlists (add and remove), without running the loop | `sync_playlists_to_lb.py` |
 | A concert recording was downloaded instead of the studio track (`Orion (Turin, Italy - 2018)`) | `sync_playlists_to_lb.py` puts the studio recording on ListenBrainz and deletes the file; the app downloads the right one |
 | The same track appears more than once in a ListenBrainz playlist | `dedupe_lb_playlists.py` |
@@ -195,6 +196,21 @@ Gives every track in one Plex playlist the same star rating. The app does the re
 python3 plex_rate_playlist.py --playlist "My Playlist" --stars 5
 python3 plex_rate_playlist.py --playlist "Covers" --stars 1 --dry-run
 ```
+
+### undo_downloads.py
+
+Deletes the files the app downloaded in its last cycle. Use it when ListenBrainz held entries you never asked for and the app fetched them. The app names every downloaded track in the recap at the end of a cycle; the script reads the app's log, takes the last recap, and looks for each file where the app files a download: `<playlist>/<Artist>/<album>/<Artist> - <Title>.flac` or `.mp3`, with the app's own naming rules.
+
+A file is deleted only when it is the one file of that name below the artist's folder and it was written after the cycle started. A track with no such file, with several, or with an older file is listed and left alone. Without `--apply` nothing is deleted and every file is listed. With `--apply` the album and artist folders that are empty afterwards go too.
+
+The log is piped in, and the script runs in the app's container, because the times in the log and the paths are the container's:
+
+```bash
+docker logs <container> 2>&1 | docker exec -i <container> python3 /app/tools/scripts/undo_downloads.py
+docker logs <container> 2>&1 | docker exec -i <container> python3 /app/tools/scripts/undo_downloads.py --apply
+```
+
+A container whose image is older than the script gets it with `docker cp undo_downloads.py <container>:/app/tools/scripts/`, which restarts nothing. Afterwards scan the libraries in Plex and empty its trash. The entries stay on ListenBrainz: remove them there too (`sync_playlists_to_lb.py`), or the next cycle downloads the files again.
 
 ### repair_numbered_tracks.py
 
