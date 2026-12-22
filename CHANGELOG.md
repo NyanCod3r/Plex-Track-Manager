@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.17.0](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.16.0...v0.17.0) (2026-12-22)
+
+
+### Features
+
+* **scripts:** undo_downloads.py deletes the files the app downloaded in its last cycle ([587f32d](https://github.com/NyanCod3r/Plex-Track-Manager/commit/587f32d7c0f8e7423eb1fcbd57a917e0d04207ef))
+
 ## [0.16.0](https://github.com/NyanCod3r/Plex-Track-Manager/compare/v0.15.5...v0.16.0) (2026-12-21)
 
 
